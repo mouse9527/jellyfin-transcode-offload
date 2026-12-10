@@ -12,10 +12,18 @@ URL（令牌是每次派发生成的随机串，URL 本身就是授权，按秘�
 
 文件名只能是 `<basename>.mp4` 或 `<basename>.<后缀>.<srt|ass|ssa|vtt>`。
 
-服务端：FileServer(lookup, on_commit)。lookup(令牌) 返回 grant（dict：source_path、out_dir、basename、subtitles）或 None。
+服务端：FileServer(lookup, on_commit, publish_guard)。lookup(令牌) 返回 grant（dict：source_path、out_dir、basename、subtitles）或 None。
+
+发布（上传的最后一步）有两条保证：
+- 不覆盖：只用硬链接（link(2) 在目标已存在时原子地失败）把临时文件放到最终名字；存储不支持硬链接就让上传失败
+  （`upload_failed`，不可重试），不退回「先查再 rename」—— 两步之间别人放进同名文件会被覆盖；
+- 不和撤销抢：长上传只在开始时查过授权，所以发布时在 publish_guard(令牌) 里再查一次，「查授权 + 放文件 + 登记提交」
+  和撤销互斥。授权已收回（任务取消、换机）时只删临时文件，回 410 `upload_failed`（不可重试），不发布、不登记。
+  publish_guard 由使用方提供（调度服务用它的库锁和任务状态判断）；不提供时用本服务自己的锁 + lookup 再查一次。
 客户端：head_size、probe_out、upload、download、sha256_file。
 """
 
+import errno
 import hashlib
 import http.client
 import json
@@ -23,6 +31,7 @@ import os
 import re
 import shutil
 import threading
+from contextlib import contextmanager
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlsplit
@@ -80,15 +89,32 @@ def parse_range(header, size):
 
 # ---------------------------------------------------------------- 服务端
 
+class GrantRevoked(Exception):
+    """发布时授权已经收回（任务取消、换机或已结束）。"""
+
+
+class NoExclusivePublish(OSError):
+    """存储不支持硬链接，没法保证不覆盖地发布。"""
+
+
 class FileServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, lookup, on_commit=None, space_margin=1024 ** 3):
+    def __init__(self, addr, lookup, on_commit=None, space_margin=1024 ** 3, publish_guard=None):
         self.lookup = lookup
         self.on_commit = on_commit
         self.space_margin = int(space_margin)
+        self.publish_lock = threading.Lock()
+        self.publish_guard = publish_guard or self._default_guard
         super().__init__(addr, _FileHandler)
+
+    @contextmanager
+    def _default_guard(self, token):
+        with self.publish_lock:
+            if self.lookup(token) is None:
+                raise GrantRevoked()
+            yield
 
 
 class _FileHandler(BaseHTTPRequestHandler):
@@ -278,7 +304,19 @@ class _FileHandler(BaseHTTPRequestHandler):
             self._json(422, tow_api.error_body("upload_failed", "SHA-256 不一致", True))
             return
         try:
-            placed = _place_no_overwrite(tmp, final)
+            with self.server.publish_guard(token):
+                placed = _place_no_overwrite(tmp, final)
+                if placed and self.server.on_commit:
+                    self.server.on_commit(token, name, final, length, sha)
+        except GrantRevoked:
+            _unlink(tmp)
+            tow_api.log("files PUT 发布前授权已收回，丢弃", redact(token), name)
+            self._json(410, tow_api.error_body("upload_failed", "上传授权已收回（任务已取消或换机），成品没有发布", False))
+            return
+        except NoExclusivePublish as e:
+            _unlink(tmp)
+            self._json(500, tow_api.error_body("upload_failed", "存储端不支持硬链接，不能保证不覆盖，拒绝发布：%r" % e, False))
+            return
         except OSError as e:
             _unlink(tmp)
             self._json(500, tow_api.error_body("internal", "放不进去：%r" % e, True))
@@ -286,8 +324,6 @@ class _FileHandler(BaseHTTPRequestHandler):
         if not placed:
             self._json(409, tow_api.error_body("output_exists", "已存在：%s" % name))
             return
-        if self.server.on_commit:
-            self.server.on_commit(token, name, final, length, sha)
         self._json(201, {"path": final, "size_bytes": length, "sha256": sha})
         self._done("PUT", token, 201)
 
@@ -299,25 +335,28 @@ def _unlink(p):
         pass
 
 
-def _place_no_overwrite(tmp, final):
-    """原子地放到 final，已存在就不放（返回 False）。NFS 支持硬链接时用 link，不支持时退回 rename。"""
+_NO_LINK_ERRNOS = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
+
+
+def _place_no_overwrite(tmp, final, link=os.link):
+    """原子排他地放到 final：只用硬链接，目标已存在时 link 原子地失败（返回 False，不覆盖）。
+    存储不支持硬链接时抛 NoExclusivePublish，不退回 rename（rename 会覆盖两步之间别人放进来的同名文件）。
+    调用方负责在失败时删临时文件。"""
     try:
-        os.link(tmp, final)
+        link(tmp, final)
     except FileExistsError:
         _unlink(tmp)
         return False
-    except OSError:
-        if os.path.exists(final):
-            _unlink(tmp)
-            return False
-        os.rename(tmp, final)
-        return True
+    except OSError as e:
+        if e.errno in _NO_LINK_ERRNOS:
+            raise NoExclusivePublish(e.errno, "不支持硬链接：%s" % e.strerror)
+        raise
     _unlink(tmp)
     return True
 
 
-def start_file_server(lookup, host, port, on_commit=None, space_margin=1024 ** 3):
-    srv = FileServer((host, port), lookup, on_commit, space_margin)
+def start_file_server(lookup, host, port, on_commit=None, space_margin=1024 ** 3, publish_guard=None):
+    srv = FileServer((host, port), lookup, on_commit, space_margin, publish_guard)
     threading.Thread(target=srv.serve_forever, name="tow-files", daemon=True).start()
     return srv
 
