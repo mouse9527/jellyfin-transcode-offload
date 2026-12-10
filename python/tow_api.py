@@ -8,7 +8,7 @@ backend 需要实现：
     capabilities() -> dict
     submit(request: dict) -> tuple[int, dict]        # 202 新建 / 200 幂等重复；冲突等用 ApiError
     get_job(job_id: str) -> dict | None
-    cancel_job(job_id: str) -> dict | None
+    cancel_job(job_id: str) -> dict | None           # 没有这个任务：封住 id 后 raise fenced_error()（404 fenced）
 
 管理接口（可选，只有配置了管理令牌才开；目前只有调度服务实现）：
     drain_status() -> dict                           # GET    /v1/admin/drain
@@ -63,6 +63,20 @@ class ApiError(Exception):
 
     def body(self):
         return error_body(self.code, self.message, self.retryable)
+
+
+FENCED_CODE = "fenced"
+
+
+def fenced_error():
+    """DELETE 一个还没有的 id：实现方先把 id 封住（持久化，之后同 id 的提交一律 409），再回 404 fenced。
+    调用方只认这个错误码作为「封号确认」；普通的 404 not_found（例如还不会封号的旧版 worker）不算。"""
+    return ApiError(404, FENCED_CODE, "没有这个任务；这个 id 已封住，之后同 id 的提交会被拒（409 id_conflict）")
+
+
+def is_fenced(err):
+    """客户端拿到的错误是不是明确的封号确认（404 + code=fenced）。"""
+    return isinstance(err, ClientError) and err.status == 404 and err.code == FENCED_CODE
 
 
 def error_body(code, message, retryable=False):

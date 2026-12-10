@@ -9,7 +9,8 @@
   管理接口用单独的**管理令牌**：调用方令牌访问管理接口回 403 `forbidden`，管理令牌访问其它接口也回 403；两个令牌不能相同（相同就拒绝启动）；没配管理令牌的实现对管理接口回 404。
 - **声明式目标规格**：请求只写「要什么」（编码、profile、level、分辨率上限、HDR10/SDR、CBR/VBR 和码率、AAC 声道和码率、字幕方式），**不接受 ffmpeg 参数**；schema 里所有对象都是 `additionalProperties: false`，多一个字段就 400。
 - **幂等**：`id` 由调用方生成。同一个 `id` 再提交同样的请求返回 200 和现有任务；请求不同返回 409 `id_conflict`。
-- **取消未知 id 会封住它**：`DELETE` 一个还没有的 `id` 回 404，同时记下这个 `id`（持久化，保留期同已结束任务），之后用它提交一律 409 `id_conflict`。
+- **取消未知 id 会封住它**：`DELETE` 一个还没有的 `id`，先记下这个 `id`（持久化，保留期同已结束任务）再回 **404 `fenced`**，之后用它提交一律 409 `id_conflict`。
+  `fenced` 是明确的封号确认；普通的 404 `not_found`（还不会封号的旧版实现）不算，调用方不能据此认为「还在路上的旧提交」不会再入队。
   这样调用方在提交超时、结果不明时，用 `DELETE` 拿到 404 就能确认：那份还在路上的提交以后也不会入队。`GET` 的 404 没有这个保证。
 - **能力**：目标超出 `capabilities` 声明（例如 level 6.1、码率超上限）返回 422 `unsupported_target`；暂时不能接（忙、过热、和 mobile-mcp 冲突）返回 503，`retryable: true`。
 - **原片和成品放在哪（存储后端可替换）**：`capabilities.storage` 声明后端支持哪些方式，缺省等价于 `{source: [path], output: [path]}`。
@@ -28,7 +29,7 @@
 - 打开的状态存在实现自己的库里，**重启后保持**（缩容再拉起不会立刻开始接单），要显式 `DELETE` 才恢复。
 - `DrainStatus.idle`：`running`（已派出没结束）= 0、`dispatching`（发出了、结果还没确认的派发，包括服务重启前留下、还没向 worker 核对的）= 0、
   `uploads_in_progress`（正在往存储写的上传）= 0、`orphans`（worker 上待取消的旧任务：失联、取消后还没停下、派发结果不明）= 0。
-  worker 上的任务要 worker 确认已到终态，或对 `DELETE` 回 404（id 已被封住，还在路上的旧提交也进不来）才放行；`GET` 的 404 不算。
+  worker 上的任务要 worker 确认已到终态，或对 `DELETE` 回 404 `fenced`（id 已被封住，还在路上的旧提交也进不来）才放行；`GET` 的 404、`DELETE` 的普通 404 `not_found`（旧版 worker 不封号）都不算。
   派发结果没落库（例如写库失败）时待确认记录保留，下一轮向 worker 核对，之前不算空闲。`drained` = 打开且空闲：此刻没有任务在跑或在动存储，关闭之前也不会有新任务开始。
   `queued` 只报告，不影响空闲。`POST` 返回之后不会再有新任务入库或开始派发（和提交、派发用同一把锁）。
 
@@ -38,6 +39,7 @@
 | `unauthorized` | 401 | 否 |
 | `bad_request` | 400：schema 不符、JSON 坏 | 否 |
 | `not_found` | 404 | 否 |
+| `fenced` | 404 | 否 |
 | `id_conflict` | 409 | 否 |
 | `unsupported_target` | 422 | 否 |
 | `forbidden` | 403：令牌有效但身份不对（调用方令牌访问管理接口，或反过来） | 否 |

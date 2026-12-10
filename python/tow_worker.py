@@ -978,7 +978,7 @@ class Worker:
                 # 调度服务据此确认「还在路上的旧提交」不会在它放行（drain 判空闲）之后再入队
                 self.fenced[job_id] = time.time()
                 self._save()
-                return None
+                raise tow_api.fenced_error()      # 封住、落盘之后才回 404 fenced
             if job["state"] == "queued":
                 self._finish(job, "cancelled", {"code": "cancelled", "message": "调用方取消", "retryable": False})
             elif job["state"] in ("running", "verifying"):

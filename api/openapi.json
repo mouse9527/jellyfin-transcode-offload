@@ -56,11 +56,11 @@
       },
       "delete": {
         "operationId": "cancelJob",
-        "summary": "取消任务并删除暂存文件（.part）；已结束的任务原样返回，不删成品。没有这个任务时回 404，并封住这个 id：之后同 id 的提交一律 409 id_conflict（调用方据此确认还在路上的旧提交不会再入队）",
+        "summary": "取消任务并删除暂存文件（.part）；已结束的任务原样返回，不删成品。没有这个任务时先封住这个 id（持久化），再回 404 code=fenced：之后同 id 的提交一律 409 id_conflict。调用方只凭 404 fenced 确认还在路上的旧提交不会再入队；普通 404 not_found（例如还不会封号的旧版实现）不算确认",
         "responses": {
           "200": {"description": "取消后的任务（或已结束的任务）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
           "401": {"$ref": "#/components/responses/Unauthorized"},
-          "404": {"$ref": "#/components/responses/NotFound"}
+          "404": {"description": "没有这个任务。code=fenced：id 已封住（之后同 id 的提交 409）；code=not_found：id 格式不对（或旧版实现，没有封号）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -173,7 +173,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "机器可读。常见值：unauthorized, forbidden, draining, bad_request, not_found, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, source_changed, source_unreachable, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, verify_failed, upload_failed, thermal, preempted, worker_lost, worker_restarted, cancelled, internal"
+            "description": "机器可读。常见值：unauthorized, forbidden, draining, bad_request, not_found, fenced, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, source_changed, source_unreachable, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, verify_failed, upload_failed, thermal, preempted, worker_lost, worker_restarted, cancelled, internal"
           },
           "message": {"type": "string"},
           "retryable": {"type": "boolean"}

@@ -357,7 +357,7 @@ class LateSubmit(DrainBase):
         self.submit(sf.request("ls-1"))
         self.assertTrue(fake.entered.wait(5))
         self.env.admin.drain()
-        # 调度这边 0.5 秒超时 → 结果不明 → 待取消 → DELETE 回 404（worker 封住这个 id）→ 放行
+        # 调度这边 0.5 秒超时 → 结果不明 → 待取消 → DELETE 回 404 fenced（worker 封住这个 id）→ 放行
         _wait(lambda: (lambda x: x if x["drained"] else None)(self.status()), what="空闲")
         self.assertIn("ls-1.d1", fake.fenced)
         fake.gate.set()                               # 卡在 worker 里的原提交这时才处理
@@ -422,12 +422,12 @@ class StubbornFake(fake_backend.FakeBackend):
             return super().cancel_job(job_id)
         with self.lock:
             job = self.jobs.get(job_id)
-            if job is None:
-                return None
-            self.cancels.append(job_id)
-            self.pending_cancel.add(job_id)
-            self._advance(job)
-            return copy.deepcopy(job)
+            if job is not None:
+                self.cancels.append(job_id)
+                self.pending_cancel.add(job_id)
+                self._advance(job)
+                return copy.deepcopy(job)
+        return super().cancel_job(job_id)          # 没有这个任务：照常封号、回 404 fenced
 
     def release(self):
         self.stubborn = False
@@ -475,6 +475,75 @@ class NotYetStopped(DrainBase):
         self.assertEqual(fake.jobs["lw-1.d1"]["state"], "cancelled")
         self.assertEqual(self.env.client.get("lw-1")["state"], "queued", "drain 时不重派")
         self.assertEqual(len(fake.submits), 1)
+
+
+class LegacyFake(BlockingFake):
+    """还不会封号的旧版 worker：DELETE 没有的 id 只回普通 404 not_found，之后同 id 的提交照样入队。"""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.legacy = True
+
+    def cancel_job(self, job_id):
+        with self.lock:
+            unknown = job_id not in self.jobs
+        if self.legacy and unknown:
+            raise tow_api.ApiError(404, "not_found", "没有这个任务")
+        return super().cancel_job(job_id)
+
+
+class LegacyWorker(DrainBase):
+    """混跑或回滚到旧版 worker（复审第 3 轮）：普通 404 不是封号确认，调度不能据此报空闲。"""
+    env_kw = {"n_workers": 1, "fake_cls": LegacyFake, "http_timeout_s": 0.5}
+
+    def test_plain_404_from_old_worker_keeps_not_drained(self):
+        fake = self.env.fakes["phone-a"]
+        fake.gate = threading.Event()
+        self.submit(sf.request("lg-1"))
+        self.assertTrue(fake.entered.wait(5))
+        self.env.admin.drain()
+        # 调度 0.5 秒超时 → 结果不明 → 待取消；旧 worker 对 DELETE 只回普通 404、不封号 → 不放行
+        _wait(lambda: self.status()["orphans"] == 1, what="记成待取消")
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            st = self.status()
+            self.assertFalse(st["drained"], "旧 worker 没确认封号，不能报空闲：%s" % st)
+            self.assertEqual(st["orphans"], 1)
+            time.sleep(0.05)
+        self.assertNotIn("lg-1.d1", fake.fenced)
+        fake.gate.set()                               # 原提交这时才处理：旧 worker 照样入队
+        _wait(lambda: fake.results, what="原提交处理完")
+        self.assertEqual(fake.results, [("lg-1.d1", 202)])
+        # 调度随后在 worker 上看到它、叫它取消，确认到终态之后才放行
+        st = _wait(lambda: (lambda x: x if x["drained"] else None)(self.status()), what="空闲")
+        self.assertIn(fake.jobs["lg-1.d1"]["state"], TERMINAL)
+        self.assertEqual(st["orphans"], 0)
+        self.assertEqual(self.env.client.get("lg-1")["state"], "queued", "drain 时不重派")
+        self.assertEqual(len(fake.submits), 1)
+
+    def test_leftover_pending_on_old_worker_stays_not_idle_until_fenced(self):
+        sched = self.env.sched
+        fake = self.env.fakes["phone-a"]
+        sched.stop_event.set()                        # 停掉调度循环，逐步手动推进
+        sched.kick.set()
+        time.sleep(0.15)
+        now = tow_api.utc_now()
+        sched.store.x("INSERT INTO jobs (id, request, state, created_at, updated_at, dispatches) VALUES (?,?,?,?,?,?)",
+                      ("lo-1", json.dumps(sf.request("lo-1")), "queued", now, now, 1))
+        sched.store.x("INSERT INTO pending_dispatches VALUES (?,?,?,?,?)", ("lo-1.d1", "lo-1", "phone-a", 1, time.time()))
+        sched.set_drain(True, "test")
+        sched.reconcile_pending(time.time())
+        st = sched.drain_status()
+        self.assertEqual((st["dispatching"], st["orphans"], st["drained"]), (0, 1, False), "普通 404 不算确认，记成待取消")
+        for _ in range(3):
+            sched.cancel_orphans()
+            self.assertFalse(sched.drain_status()["drained"], "旧 worker 一直只回普通 404：一直不放行")
+        self.assertNotIn("lo-1.d1", fake.fenced)
+        fake.legacy = False                           # worker 升级到会封号的版本
+        sched.cancel_orphans()
+        st = sched.drain_status()
+        self.assertEqual((st["orphans"], st["drained"]), (0, True))
+        self.assertIn("lo-1.d1", fake.fenced)
 
 
 class AdminAuth(unittest.TestCase):

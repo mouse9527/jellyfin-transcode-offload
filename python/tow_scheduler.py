@@ -321,6 +321,7 @@ class Scheduler:
         # 同时记在库里的 pending_dispatches：进程在派发途中退出（Pod 重启）时留下的记录，启动后逐条向 worker 核对
         self.inflight = set()
         self._cancel_sent = {}
+        self._unfenced_logged = set()   # 回过普通 404、没确认封号的 (worker, worker 任务 id)，只记一次日志
         rows = self.store.q("SELECT value FROM settings WHERE key='drain'")
         self.drain = json.loads(rows[0]["value"]) if rows else None
         if self.drain:
@@ -484,7 +485,7 @@ class Scheduler:
             if not rows:
                 # 和 worker 一样：取消一个还没有的 id 就封住它，之后同 id 的提交 409（接口 v1 的约定）
                 self.store.x("INSERT OR IGNORE INTO fenced (id, created) VALUES (?,?)", (job_id, time.time()))
-                return None
+                raise tow_api.fenced_error()
         r = rows[0]
         if r["state"] in tow_api.TERMINAL_STATES:
             return row_to_job(r)
@@ -496,7 +497,9 @@ class Scheduler:
                     # worker 收到了取消但还没停下来（它最多等 30 秒就返回）：记成待取消，确认停下之前不算空闲
                     self.store.x("INSERT OR IGNORE INTO orphans VALUES (?,?)", (r["assigned_to"], r["worker_job_id"]))
             except (tow_api.ClientError, OSError, ValueError) as e:
-                if not (isinstance(e, tow_api.ClientError) and e.status == 404):
+                # 只有明确的封号确认（404 fenced）才算 worker 上没有；普通 404（旧版 worker 不封号）照样记成待取消
+                if not tow_api.is_fenced(e):
+                    self._note_unfenced(r["assigned_to"], r["worker_job_id"], e)
                     self.store.x("INSERT OR IGNORE INTO orphans VALUES (?,?)", (r["assigned_to"], r["worker_job_id"]))
         now = tow_api.utc_now()
         self.store.x("UPDATE jobs SET state='cancelled', updated_at=?, finished_at=?, error=? "
@@ -705,9 +708,10 @@ class Scheduler:
         """问 worker 这个派发在不在。返回 (结论, remote)：
         - ("present", job)：worker 有这个任务（GET 到了）；
         - ("cancelled", job)：GET 404 后补发的 DELETE 拿到了任务（旧提交刚好入队），已经叫它取消；
-        - ("gone", None)：DELETE 回 404。worker 对未知 id 的 DELETE 会封住这个 id（之后同 id 的提交一律 409），
-          所以只有这种 404 才说明「还在路上的旧提交」不会在放行之后再入队；GET 的 404 不算数；
-        - ("unknown", None)：问不到（离线、超时、出错）。"""
+        - ("gone", None)：DELETE 回 404 fenced。worker 对未知 id 的 DELETE 会封住这个 id（之后同 id 的提交一律 409）
+          再回 404 fenced，所以只有这个明确的封号确认才说明「还在路上的旧提交」不会在放行之后再入队；
+          GET 的 404 不算数，DELETE 的普通 404 not_found（旧版 worker 不封号）也不算数；
+        - ("unknown", None)：问不到（离线、超时、出错），或者 worker 只回了普通 404、没确认封号。"""
         if w is None:
             return "gone", None            # worker 已经从配置里去掉（人工处置的出口）
         try:
@@ -720,16 +724,31 @@ class Scheduler:
         try:
             return "cancelled", w.client.cancel(wid)
         except tow_api.ClientError as e:
-            return ("gone", None) if e.status == 404 else ("unknown", None)
+            if tow_api.is_fenced(e):
+                return "gone", None
+            self._note_unfenced(w.name, wid, e)
+            return "unknown", None
         except (OSError, ValueError):
             return "unknown", None
+
+    def _note_unfenced(self, name, wid, err):
+        """worker 对 DELETE 回了普通 404（不是 404 fenced）：多半是还没升级的旧版 worker，它不封号，
+        还在路上的旧提交之后仍可能入队，所以不能据此放行。每个任务只记一次日志，免得每轮刷屏。"""
+        if not (isinstance(err, tow_api.ClientError) and err.status == 404):
+            return
+        key = (name, wid)
+        if key in self._unfenced_logged:
+            return
+        self._unfenced_logged.add(key)
+        tow_api.log("worker %s 对 DELETE %s 回了普通 404、没有确认封号（旧版 worker？）：保持待取消、不算空闲，"
+                    "升级 worker 或按 SCHEDULER.md 人工处置" % (name, wid))
 
     def reconcile_pending(self, now):
         """没确认结果的派发记录（进程在派发途中退出、或派发后记账失败留下的）：逐条问 worker。
         - worker 有，任务还是这次派发（排队、编号一致、没被取消）→ 接管：记成 running，后面照常跟踪（包括已经跑完的）；
         - worker 有，但任务已经变了（被取消、重排）→ 还没结束的记成待取消；
-        - worker 确认没有（DELETE 404，id 已被封住）→ 删记录、收回授权；
-        - 问不到 → 记成待取消（确认之前不算空闲），任务本身放回可派状态，收回授权。"""
+        - worker 确认没有（DELETE 回 404 fenced，id 已被封住）→ 删记录、收回授权；
+        - 问不到、或者只回了普通 404（没确认封号）→ 记成待取消（确认之前不算空闲），任务本身放回可派状态，收回授权。"""
         with self.store.lock:
             rows = [p for p in self.store.q("SELECT * FROM pending_dispatches") if p["worker_job_id"] not in self.inflight]
         for p in rows:
@@ -766,8 +785,8 @@ class Scheduler:
         self.store.x("DELETE FROM pending_dispatches WHERE worker_job_id=?", (wid,))
 
     def cancel_orphans(self, now=None):
-        """待取消的旧任务：先发一次取消，之后用 GET 核对；worker 确认已到终态、或对 DELETE 回 404（id 已被封住）才移除。
-        GET 的 404 不算数（旧提交可能还在路上），要再发一次 DELETE。
+        """待取消的旧任务：先发一次取消，之后用 GET 核对；worker 确认已到终态、或对 DELETE 回 404 fenced（id 已被封住）才移除。
+        GET 的 404 不算数（旧提交可能还在路上），要再发一次 DELETE；DELETE 的普通 404（旧版 worker 不封号）也不算数。
         worker 取消时最多等 30 秒就返回，返回时可能还在跑，所以不能以「取消请求成功」为准。
         worker 已经从配置里去掉的直接移除（人工处置的出口，见 SCHEDULER.md）。"""
         now = now or time.time()
@@ -791,15 +810,17 @@ class Scheduler:
                             raise
                         remote = w.client.cancel(r["worker_job_id"])   # GET 404 → 用 DELETE 封住再确认
             except tow_api.ClientError as e:
-                if e.status != 404:
-                    continue
-                remote = None                         # DELETE 404：没有这个任务，id 已被封住
+                if not tow_api.is_fenced(e):
+                    self._note_unfenced(r["worker"], r["worker_job_id"], e)
+                    continue                          # 没确认封号（含旧版 worker 的普通 404）：下一轮再看
+                remote = None                         # DELETE 404 fenced：没有这个任务，id 已被封住
             except (OSError, ValueError):
                 continue
             if remote is not None and remote.get("state") not in tow_api.TERMINAL_STATES:
                 continue                              # 还没停下，下一轮再看
             self.store.x("DELETE FROM orphans WHERE worker=? AND worker_job_id=?", key)
             self._cancel_sent.pop(key, None)
+            self._unfenced_logged.discard(key)
 
     def dispatch(self, now):
         if self.drain is not None or self.cfg.get("paused") or not in_windows(self.cfg["dispatch_windows"], time.localtime(now)):

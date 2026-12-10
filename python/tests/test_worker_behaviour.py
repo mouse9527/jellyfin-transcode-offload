@@ -309,12 +309,12 @@ class WorkerBehaviour(Harness):
 
 class Fencing(Harness):
     def test_cancel_of_unknown_id_fences_it_across_restart(self):
-        # DELETE 一个还没有的 id：回 404，并封住它（写进状态文件），之后（包括重启后）同 id 的提交 409、不入队
+        # DELETE 一个还没有的 id：封住它（写进状态文件）再回 404 fenced，之后（包括重启后）同 id 的提交 409、不入队
         name = "Fence (2020)"
         src = self.env.add_source("Movie/%s/%s.mkv" % (name, name))
         req = worker_fixture.hdr_request("fence-1.d1", src, name + " - 2160p HEVC HDR10")
         status, body = self.c.call("DELETE", "/v1/jobs/fence-1.d1")
-        self.assertEqual((status, body["error"]["code"]), (404, "not_found"))
+        self.assertEqual((status, body["error"]["code"]), (404, "fenced"))
         with open(os.path.join(self.env.cfg["state_dir"], "jobs.json"), encoding="utf-8") as f:
             self.assertIn("fence-1.d1", json.load(f)["fenced"])
         self.stop()

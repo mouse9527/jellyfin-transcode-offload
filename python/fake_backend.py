@@ -183,7 +183,7 @@ class FakeBackend:
             job = self.jobs.get(job_id)
             if job is None:
                 self.fenced.add(job_id)
-                return None
+                raise tow_api.fenced_error()
             self._advance(job)
             self.cancels.append(job_id)
             if job["state"] not in tow_api.TERMINAL_STATES:

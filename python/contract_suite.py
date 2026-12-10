@@ -174,16 +174,19 @@ class ContractSuite:
     # ------------------------------------------------------------ 查询 / 取消不存在的任务
 
     def test_unknown_job(self):
-        for method in ("GET", "DELETE"):
+        # GET 没有的任务：404 not_found；DELETE 没有的任务：封住 id 后回 404 fenced（见下一条）
+        for method, code in (("GET", "not_found"), ("DELETE", "fenced")):
             status, body = self.client().call(method, "/v1/jobs/no-such-job-" + uuid.uuid4().hex[:6])
-            self.assertError(status, body, 404, "not_found")
+            self.assertError(status, body, 404, code)
 
     def test_cancel_of_unknown_id_fences_it(self):
-        # DELETE 一个还没有的 id：404，并且这个 id 之后不能再提交（409）。
-        # 调用方据此确认「还在路上的旧提交」不会在它确认之后再入队
+        # DELETE 一个还没有的 id：回 404 fenced（明确的封号确认），并且这个 id 之后不能再提交（409）。
+        # 调用方只凭 fenced 确认「还在路上的旧提交」不会在它确认之后再入队；普通 404 not_found 不算
         req = self.make_request(self.new_id())
         status, body = self.client().call("DELETE", "/v1/jobs/" + req["id"])
-        self.assertError(status, body, 404, "not_found")
+        self.assertError(status, body, 404, "fenced")
+        status, body = self.client().call("DELETE", "/v1/jobs/" + req["id"])
+        self.assertError(status, body, 404, "fenced")         # 重复 DELETE 幂等
         status, body = self.client().call("POST", "/v1/jobs", req)
         self.assertError(status, body, 409, "id_conflict")
         status, body = self.client().call("GET", "/v1/jobs/" + req["id"])
