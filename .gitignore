@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+bin/
+obj/
+*.user
+.vs/
+.idea/
+artifacts/
+TestResults/
