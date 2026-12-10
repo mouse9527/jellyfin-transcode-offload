@@ -3,6 +3,7 @@
 import time
 import unittest
 
+import fake_backend
 import scheduler_fixture as sf
 import tow_scheduler
 
@@ -234,6 +235,59 @@ class Exhausted(unittest.TestCase):
         job = self.env.wait("t-1", lambda j: j["state"] in TERMINAL)
         self.assertEqual(job["state"], "succeeded", job)
         self.assertEqual(job["attempts"], 3)
+
+
+class AlwaysHotFake(fake_backend.FakeBackend):
+    """名字里带 Hot 的片每次跑都因过热被 worker 停掉（thermal，可重试），其它片正常。"""
+
+    def submit(self, request):
+        out = super().submit(request)
+        if out[0] == 202 and "Hot" in request["source"]["path"]:
+            with self.lock:
+                self.fail_plan[request["id"]] = ("thermal", True)
+        return out
+
+
+class ThermalLoop(unittest.TestCase):
+    """单台手机、两部片（复审 PR #8）：一部总在转完前过热，不能无限重排、一直占住队首，后面的片要能派出去。"""
+
+    def setUp(self):
+        self.env = sf.Env(n_workers=1, fake_cls=AlwaysHotFake, max_thermal_stops=3)
+
+    def tearDown(self):
+        self.env.cleanup()
+
+    def test_repeatedly_hot_job_gives_way_then_fails(self):
+        fake = self.env.fakes["phone-a"]
+        self.env.client.submit(sf.request("hot-1", name="Hot (2020)"))
+        deadline = time.time() + 10
+        while not fake.submits and time.time() < deadline:      # 先让这部片派出去、在跑
+            time.sleep(0.01)
+        self.env.client.submit(sf.request("cool-1", name="Cool (2021)"))     # 同优先级、提交得更晚
+        cool = self.env.wait("cool-1", lambda j: j["state"] in TERMINAL)
+        hot = self.env.wait("hot-1", lambda j: j["state"] in TERMINAL)
+        self.assertEqual(cool["state"], "succeeded", cool)
+        self.assertEqual(hot["state"], "failed", hot)
+        self.assertEqual(hot["error"]["code"], "thermal")
+        self.assertFalse(hot["error"]["retryable"], "到上限就不再自动重排")
+        self.assertIn("已因过热停止 3 次", hot["error"]["message"])
+        hot_runs = [r for r in fake.submits if "Hot" in r["source"]["path"]]
+        self.assertEqual(len(hot_runs), 3)
+        # 过热停过一次之后，后提交的片先派，不用等这部片耗完 3 次
+        order = ["hot" if "Hot" in r["source"]["path"] else "cool" for r in fake.submits]
+        self.assertEqual(order[:2], ["hot", "cool"], order)
+        self.assertLessEqual(cool["finished_at"], hot["finished_at"])
+
+    def test_limit_zero_means_unlimited(self):
+        self.env.sched.cfg["max_thermal_stops"] = 0
+        self.env.client.submit(sf.request("hot-2", name="Hot (2022)"))
+        fake = self.env.fakes["phone-a"]
+        deadline = time.time() + 10
+        while time.time() < deadline and len(fake.submits) < 5:
+            time.sleep(0.05)
+        self.assertGreaterEqual(len(fake.submits), 5)
+        self.assertNotIn(self.env.client.get("hot-2")["state"], TERMINAL)
+        self.env.client.cancel("hot-2")
 
 
 class Paused(unittest.TestCase):

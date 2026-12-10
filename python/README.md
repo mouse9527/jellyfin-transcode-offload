@@ -64,8 +64,8 @@ HDR10、AAC 声道、时长误差 ≤ max(2s, 0.5%)），通过才改名为 `<�
   - 停下后手机不接新任务，直到电池低于降速档、CPU 低于 75°C、Thermal Status = 0（和开跑前的门槛一样），凉下来再接；
   - 同一部片在这台手机上因过热被停过 N 次，再派过来时解码线程（`-threads` / `-filter_threads`）减为 `cpu.threads` 的 1/2^N，
     不低于 `min_threads`（`cpu.threads` 是 0 时按 CPU 核数算；`retry_threads_halving: false` 可关）。软解原片是主要热源，线程少了更凉、更慢；
-  - 代价：停了要从头转，前面的进度白费。调度服务对 `thermal` 不计重试次数，一部片在这台手机上一直过热会一直重排（线程逐次减半到 `min_threads`），
-    要看 `thermal` 的次数决定要不要人工处理（改阈值、加散热、换片）。
+  - 代价：停了要从头转，前面的进度白费。调度服务对 `thermal` 不计 `max_attempts`，但单独计次：同一任务过热停 `max_thermal_stops`（默认 3）次就失败、
+    不再自动重排；同优先级里过热停过的往后排，单台手机时后面的片照样能派（见 SCHEDULER.md「重试」）。失败后要人工决定改阈值、加散热还是换片再重新提交。
   - 旧配置里的 `reduce_duty` / `duty_period_s` / `max_pause_s` 不再使用，留着不报错。
 
   `capabilities.device`（电池温度、电量、是否在充电、CPU 温度、Thermal Status、档位）和 `progress.throttle` 都能在调度服务里看到。阈值全部可配。
