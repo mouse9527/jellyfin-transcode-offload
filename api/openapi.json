@@ -3,7 +3,7 @@
   "info": {
     "title": "Transcode offload service",
     "version": "1.0.0",
-    "description": "与实现无关的离线转码接口。调用方只写声明式的目标规格（不传 ffmpeg 参数），各实现自己翻译成命令。路径一律是被调用方命名空间里的绝对 POSIX 路径；调度服务负责在调用方路径和 worker 路径之间映射。所有接口都要 Bearer 令牌。"
+    "description": "与实现无关的离线转码接口。调用方只写声明式的目标规格（不传 ffmpeg 参数），各实现自己翻译成命令。路径一律是被调用方命名空间里的绝对 POSIX 路径；调度服务负责在调用方路径和 worker 路径之间映射。不能直接访问存储的后端（手机）用 URI：原片走 HTTP 源（支持 Range），成品本地写好后按存储协议上传（见 api/README.md）。所有接口都要 Bearer 令牌。"
   },
   "servers": [
     {"url": "http://transcode-offload.media.svc:8080", "description": "k8s 调度服务（聚合实现）"},
@@ -89,6 +89,38 @@
         "maxLength": 4096,
         "pattern": "^/"
       },
+      "ResourceUri": {
+        "type": "string",
+        "minLength": 8,
+        "maxLength": 4096,
+        "pattern": "^(file|https?)://[^\\s]+$",
+        "description": "http(s):// 必须支持 Range 读（ffmpeg 要能跳读）；file:// 等价于本地路径"
+      },
+      "DeviceStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["battery_temp_c", "battery_level", "charging", "cpu_temp_c", "thermal_status", "throttle"],
+        "description": "设备状态（手机 worker 报；读不到的项为 null）",
+        "properties": {
+          "battery_temp_c": {"type": ["number", "null"]},
+          "battery_level": {"type": ["integer", "null"], "minimum": 0, "maximum": 100},
+          "charging": {"type": ["boolean", "null"]},
+          "cpu_temp_c": {"type": ["number", "null"], "description": "CPU/GPU 温度传感器里最高的一个"},
+          "thermal_status": {"type": ["integer", "null"], "minimum": 0, "description": "Android Thermal Status：0 无 … 4 critical"},
+          "throttle": {"type": "string", "enum": ["none", "reduced", "paused"], "description": "温控当前档位：不限、降速、暂停"},
+          "updated_at": {"type": ["string", "null"]}
+        }
+      },
+      "StorageSupport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "output"],
+        "description": "后端能怎么读原片、怎么交成品；缺省等价于 {source: [path], output: [path]}",
+        "properties": {
+          "source": {"type": "array", "items": {"type": "string", "enum": ["path", "http"]}, "description": "path：source.path / file://；http：source.uri 是 http(s)://"},
+          "output": {"type": "array", "items": {"type": "string", "enum": ["path", "upload"]}, "description": "path：直接写到目录；upload：本地写好后按存储协议上传到 output.upload.url"}
+        }
+      },
       "Level": {
         "type": "string",
         "pattern": "^[1-9](\\.[0-9])?$",
@@ -101,7 +133,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "机器可读。常见值：unauthorized, bad_request, not_found, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, verify_failed, thermal, preempted, worker_lost, worker_restarted, cancelled, internal"
+            "description": "机器可读。常见值：unauthorized, bad_request, not_found, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, source_changed, source_unreachable, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, verify_failed, upload_failed, thermal, preempted, worker_lost, worker_restarted, cancelled, internal"
           },
           "message": {"type": "string"},
           "retryable": {"type": "boolean"}
@@ -156,6 +188,9 @@
           "video": {"type": "array", "items": {"$ref": "#/components/schemas/VideoCapability"}},
           "audio": {"type": "array", "items": {"$ref": "#/components/schemas/AudioCapability"}},
           "subtitle_modes": {"type": "array", "items": {"type": "string", "enum": ["sidecar_text", "drop"]}},
+          "storage": {"$ref": "#/components/schemas/StorageSupport"},
+          "ffmpeg_version": {"type": ["string", "null"], "description": "ffmpeg -version 的版本号（例如 9.1）；不按版本号判断能力，按编码器是否可用"},
+          "device": {"$ref": "#/components/schemas/DeviceStatus"},
           "workers": {
             "type": "array",
             "description": "只有聚合实现（调度服务）返回：每个后端的状态",
@@ -169,7 +204,9 @@
                 "accepting": {"type": "boolean"},
                 "health_reasons": {"type": "array", "items": {"type": "string"}},
                 "last_seen_at": {"type": ["string", "null"]},
-                "job_id": {"type": ["string", "null"]}
+                "job_id": {"type": ["string", "null"]},
+                "ffmpeg_version": {"type": ["string", "null"]},
+                "device": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/DeviceStatus"}]}
               }
             }
           }
@@ -230,10 +267,27 @@
           "source": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["path"],
+            "description": "path 和 uri 二选一",
+            "oneOf": [{"required": ["path"]}, {"required": ["uri"]}],
             "properties": {
               "path": {"$ref": "#/components/schemas/AbsPath"},
-              "size_bytes": {"type": "integer", "minimum": 0, "description": "可选；给了就要求和实际文件一致（防止原片在排队期间被替换）"}
+              "uri": {"$ref": "#/components/schemas/ResourceUri"},
+              "name": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^/\\u0000]+$", "description": "原片文件名（uri 方式下给，用来从外挂字幕文件名里取语言后缀）"},
+              "size_bytes": {"type": "integer", "minimum": 0, "description": "可选；给了就要求和实际文件一致（防止原片在排队期间被替换）"},
+              "external_subtitles": {
+                "type": "array",
+                "maxItems": 64,
+                "description": "原片旁的外挂字幕（uri 是 http(s) 时由调用方列出，后端不能列目录）；name 是原文件名，用来取语言后缀",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name", "uri"],
+                  "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^/\\u0000]+$"},
+                    "uri": {"$ref": "#/components/schemas/ResourceUri"}
+                  }
+                }
+              }
             }
           },
           "output": {
@@ -248,8 +302,18 @@
                 "pattern": "^[^/\\u0000]+$",
                 "description": "成品文件名（不含扩展名和 .part），例如「流浪地球2 (2023) - 2160p HEVC HDR10」"
               },
-              "directory": {"$ref": "#/components/schemas/AbsPath", "description": "可选，默认原片所在目录"}
-            }
+              "directory": {"$ref": "#/components/schemas/AbsPath", "description": "可选，默认原片所在目录；不能和 upload 同时给"},
+              "upload": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["url"],
+                "description": "后端在本地写好、校验后，把成品和外挂字幕 PUT 到 url + 文件名（存储协议见 api/README.md）",
+                "properties": {
+                  "url": {"type": "string", "minLength": 9, "maxLength": 4096, "pattern": "^https?://[^\\s]+/$", "description": "以 / 结尾；里面带一次性令牌，按秘密处理"}
+                }
+              }
+            },
+            "not": {"required": ["directory", "upload"]}
           },
           "target": {"$ref": "#/components/schemas/TargetSpec"},
           "priority": {"type": "integer", "minimum": -100, "maximum": 100, "description": "越大越先；默认 0"}
@@ -263,7 +327,11 @@
           "percent": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
           "speed": {"type": ["number", "null"], "minimum": 0},
           "out_time_s": {"type": ["number", "null"], "minimum": 0},
-          "eta_s": {"type": ["number", "null"], "minimum": 0}
+          "eta_s": {"type": ["number", "null"], "minimum": 0},
+          "phase": {"type": "string", "enum": ["encoding", "verifying", "uploading"], "description": "可选：running 时是 encoding，verifying 时是 verifying 或 uploading"},
+          "throttle": {"type": "string", "enum": ["none", "reduced", "paused"], "description": "可选：温控档位（暂停时任务仍是 running）"},
+          "paused_s": {"type": "number", "minimum": 0, "description": "可选：本次任务累计暂停秒数"},
+          "upload_percent": {"type": ["number", "null"], "minimum": 0, "maximum": 100}
         }
       },
       "ProbeSummary": {

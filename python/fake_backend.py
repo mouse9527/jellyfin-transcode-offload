@@ -33,6 +33,10 @@ def default_caps(instance="fake", max_concurrency=0):
         }],
         "audio": [{"codec": "aac", "max_channels": 6, "max_bitrate_kbps": 512}],
         "subtitle_modes": ["sidecar_text", "drop"],
+        "storage": {"source": ["path", "http"], "output": ["path", "upload"]},
+        "ffmpeg_version": None,
+        "device": {"battery_temp_c": 36.5, "battery_level": 80, "charging": True, "cpu_temp_c": 48.0,
+                   "thermal_status": 0, "throttle": "none", "updated_at": None},
     }
 
 
@@ -83,7 +87,11 @@ class FakeBackend:
         job["state"] = "succeeded"
         job["progress"] = {"percent": 100.0, "speed": 1.7, "out_time_s": dur, "eta_s": 0.0}
         req = job["request"]
-        out_dir = req["output"].get("directory") or posixpath.dirname(req["source"]["path"])
+        src = req["source"].get("path")
+        if req["output"].get("upload"):
+            out_dir = "/uploaded"          # 假后端不真传；真实现返回存储端放好的路径
+        else:
+            out_dir = req["output"].get("directory") or (posixpath.dirname(src) if src else "/uploaded")
         v = req["target"]["video"]
         job["result"] = {
             "path": posixpath.join(out_dir, req["output"]["basename"] + ".mp4"),
