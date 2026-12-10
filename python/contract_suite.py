@@ -11,6 +11,7 @@
 import copy
 import json
 import time
+import urllib.error
 import urllib.request
 import uuid
 
@@ -211,7 +212,6 @@ def _raw(base_url, method, path, data, token=None):
         req.add_header("Authorization", "Bearer " + token)
     if data is not None:
         req.add_header("Content-Type", "application/json")
-    import urllib.error
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
