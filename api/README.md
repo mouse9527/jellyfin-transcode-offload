@@ -4,9 +4,14 @@
 
 ## 约定
 - **四个接口**：`GET /v1/capabilities`、`POST /v1/jobs`、`GET /v1/jobs/{id}`、`DELETE /v1/jobs/{id}`。
+- **管理接口**（可选，目前只有调度服务实现）：`GET` / `POST` / `DELETE /v1/admin/drain`（暂停接单，见下面「drain」）。
 - **鉴权**：全部要 `Authorization: Bearer <令牌>`；没有或不对一律 401 `unauthorized`。每个后端用自己的令牌（调用方 → 调度服务一份，调度服务 → 每台手机各一份）。
+  管理接口用单独的**管理令牌**：调用方令牌访问管理接口回 403 `forbidden`，管理令牌访问其它接口也回 403；两个令牌不能相同（相同就拒绝启动）；没配管理令牌的实现对管理接口回 404。
 - **声明式目标规格**：请求只写「要什么」（编码、profile、level、分辨率上限、HDR10/SDR、CBR/VBR 和码率、AAC 声道和码率、字幕方式），**不接受 ffmpeg 参数**；schema 里所有对象都是 `additionalProperties: false`，多一个字段就 400。
 - **幂等**：`id` 由调用方生成。同一个 `id` 再提交同样的请求返回 200 和现有任务；请求不同返回 409 `id_conflict`。
+- **取消未知 id 会封住它**：`DELETE` 一个还没有的 `id`，先记下这个 `id`（持久化，保留期同已结束任务）再回 **404 `fenced`**，之后用它提交一律 409 `id_conflict`。
+  `fenced` 是明确的封号确认；普通的 404 `not_found`（还不会封号的旧版实现）不算，调用方不能据此认为「还在路上的旧提交」不会再入队。
+  这样调用方在提交超时、结果不明时，用 `DELETE` 拿到 404 就能确认：那份还在路上的提交以后也不会入队。`GET` 的 404 没有这个保证。
 - **能力**：目标超出 `capabilities` 声明（例如 level 6.1、码率超上限）返回 422 `unsupported_target`；暂时不能接（忙、过热、和 mobile-mcp 冲突）返回 503，`retryable: true`。
 - **原片和成品放在哪（存储后端可替换）**：`capabilities.storage` 声明后端支持哪些方式，缺省等价于 `{source: [path], output: [path]}`。
   - `source.path`（或 `file://`）+ `output.directory`：后端能直接访问存储（将来能挂载 NAS 的机器）。路径是被调用方命名空间里的绝对路径；调用方（Jellyfin 插件）发 Jellyfin 看到的路径，调度服务按 ConfigMap 里的映射表换掉，再把结果路径换回来。
@@ -16,15 +21,30 @@
 - **设备状态和温控**：手机 worker 在 `capabilities.device` 报电池温度、电量、是否在充电、CPU 温度、Thermal Status 和温控档位（`none` / `reduced` / `paused`）；调度服务在 `workers[].device` 原样转出。任务被温控暂停时状态仍是 `running`，`progress.throttle = paused`，`progress.paused_s` 累计暂停秒数。`capabilities.ffmpeg_version` 只用于展示，能力按编码器是否可用判断。
 - **状态**：`queued → running → verifying → succeeded | failed | cancelled`。失败带 `error.code` 和 `retryable`。
 
+## drain（暂停接单）
+- `POST /v1/admin/drain`（可带 `{"reason": "…"}`）打开，`DELETE` 关闭，`GET` 查状态；都回 `DrainStatus`，打开 / 关闭都是幂等的。运行中切换，不用重启。
+- 打开后：新的 `POST /v1/jobs` 回 **503 `draining`，`retryable: true`**，带 `Retry-After`（秒）；同一个 id、同样的请求重交（取回已有任务）照常回 200。
+  排队中的任务不再派出（含失败后重新排队的）；已派出的任务照常跑完。`capabilities.accepting = false`，`health_reasons` 里有 `draining`。
+- **调用方**收到 `draining` 要当作「稍后用同一个 id 重交」，不算失败、不计次数。
+- 打开的状态存在实现自己的库里，**重启后保持**（缩容再拉起不会立刻开始接单），要显式 `DELETE` 才恢复。
+- `DrainStatus.idle`：`running`（已派出没结束）= 0、`dispatching`（发出了、结果还没确认的派发，包括服务重启前留下、还没向 worker 核对的）= 0、
+  `uploads_in_progress`（正在往存储写的上传）= 0、`orphans`（worker 上待取消的旧任务：失联、取消后还没停下、派发结果不明）= 0。
+  worker 上的任务要 worker 确认已到终态，或对 `DELETE` 回 404 `fenced`（id 已被封住，还在路上的旧提交也进不来）才放行；`GET` 的 404、`DELETE` 的普通 404 `not_found`（旧版 worker 不封号）都不算。
+  派发结果没落库（例如写库失败）时待确认记录保留，下一轮向 worker 核对，之前不算空闲。`drained` = 打开且空闲：此刻没有任务在跑或在动存储，关闭之前也不会有新任务开始。
+  `queued` 只报告，不影响空闲。`POST` 返回之后不会再有新任务入库或开始派发（和提交、派发用同一把锁）。
+
 ## 错误码
 | code | HTTP / 场景 | retryable |
 |---|---|---|
 | `unauthorized` | 401 | 否 |
 | `bad_request` | 400：schema 不符、JSON 坏 | 否 |
 | `not_found` | 404 | 否 |
+| `fenced` | 404 | 否 |
 | `id_conflict` | 409 | 否 |
 | `unsupported_target` | 422 | 否 |
+| `forbidden` | 403：令牌有效但身份不对（调用方令牌访问管理接口，或反过来） | 否 |
 | `busy` / `unhealthy` | 503 | 是 |
+| `draining` | 503：暂停接单（drain），稍后用同一个 id 重交，不算失败 | 是 |
 | `path_not_mapped` / `path_not_allowed` | 400 / 任务失败：路径不在映射表或允许目录内 | 否 |
 | `source_missing` / `unsupported_source` | 任务失败：原片不在、原片规格做不到（例如杜比视界 P5 要 HDR10、SDR 片要 HDR10） | 否 |
 | `source_changed` | 任务失败：原片大小和提交时给的 `size_bytes` 不一致（排队期间被替换） | 否 |
@@ -55,4 +75,5 @@
 
 ## 契约测试
 `python/contract_suite.py`：任何实现都跑同一套（鉴权、能力 schema、提交/幂等/冲突、拒绝 ffmpeg 参数和不合法请求、超能力 422、404、跑完、取消）。
+有管理接口的实现（设置 `admin_token`）再跑 drain 一组：管理令牌和调用方令牌互不通用、drain 时新提交 503 `draining` 而幂等重交 200、关闭后恢复、跑着的任务算不空闲。
 本 PR 用内存假后端（`python/fake_backend.py`）自检；手机 worker 和调度服务的 PR 各自接上这套。

@@ -118,6 +118,73 @@ public class JobStateMachineTests
     }
 
     [Fact]
+    public void DrainingRejectionIsNotAFailure()
+    {
+        var e = Build.Entry();
+        var id = e.JobId;
+        JobStateMachine.ApplySubmitError(e, JobStateMachine.DrainingCode, "暂停接单", true, Now);
+        Assert.Equal(EntryState.RetryWait, e.State);
+        Assert.Null(e.ErrorCode);
+        Assert.Null(e.ErrorMessage);
+        Assert.Equal(JobStateMachine.ServiceDrainingReason, e.WaitReason);
+        Assert.True(e.ResubmitSameId);
+        Assert.Equal(Now + JobStateMachine.SubmitRetryBackoff, e.NextActionUtc);
+
+        // drain 期间反复被拒：次数和 id 都不变，一直是等重试
+        for (var i = 1; i <= 5; i++)
+        {
+            var t = Now.AddMinutes(11 * i);
+            Assert.True(JobStateMachine.RetryDue(e, t));
+            JobStateMachine.PrepareResubmit(e, t);
+            Assert.Null(e.WaitReason);
+            JobStateMachine.ApplySubmitError(e, JobStateMachine.DrainingCode, "暂停接单", true, t);
+            Assert.Equal(EntryState.RetryWait, e.State);
+        }
+
+        Assert.Equal((1, id), (e.Attempt, e.JobId));
+        Assert.Null(e.ErrorCode);
+
+        // 恢复接单后交上：等待原因清掉
+        JobStateMachine.PrepareResubmit(e, Now.AddHours(2));
+        JobStateMachine.ApplyRemote(e, Remote("queued"), Now.AddHours(2), 2);
+        Assert.Equal(EntryState.Submitted, e.State);
+        Assert.Null(e.WaitReason);
+        Assert.Equal((1, id), (e.Attempt, e.JobId));
+    }
+
+    [Fact]
+    public void DrainingAfterARealFailureKeepsTheNewIdAndTheOldError()
+    {
+        var e = Build.Entry();
+        JobStateMachine.ApplyRemote(e, Remote("failed", new ErrorBody { Code = "thermal", Message = "过热", Retryable = true }), Now, 3);
+        Assert.Equal(EntryState.RetryWait, e.State);
+        JobStateMachine.PrepareResubmit(e, Now.AddHours(2)); // 真失败后换新 id
+        var newId = e.JobId;
+        Assert.Equal(2, e.Attempt);
+
+        JobStateMachine.ApplyServiceDraining(e, Now.AddHours(2));
+        Assert.Equal(EntryState.RetryWait, e.State);
+        Assert.Equal("thermal", e.ErrorCode); // 之前的失败信息不动，也不新记一条
+
+        JobStateMachine.PrepareResubmit(e, Now.AddHours(3));
+        Assert.Equal((2, newId), (e.Attempt, e.JobId)); // 新 id 服务端没收下，重交还用它
+    }
+
+    [Fact]
+    public void OnlyRetryableDrainingCodeCountsAsDraining()
+    {
+        var e = Build.Entry();
+        JobStateMachine.ApplySubmitError(e, "busy", "忙", true, Now);
+        Assert.Null(e.WaitReason);
+        Assert.Equal("busy", e.ErrorCode);
+
+        e = Build.Entry();
+        JobStateMachine.ApplySubmitError(e, JobStateMachine.DrainingCode, "坏实现", false, Now);
+        Assert.Equal(EntryState.Failed, e.State);
+        Assert.Null(e.WaitReason);
+    }
+
+    [Fact]
     public void SubmitErrorRetriesWithSameIdWithoutCountingAnAttempt()
     {
         var e = Build.Entry();

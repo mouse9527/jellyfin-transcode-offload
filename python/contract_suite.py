@@ -6,6 +6,7 @@
     make_request(job_id, slow=False) -> dict   对这个实现合法的请求；slow=True 时任务要跑得足够久，能被取消
 可选覆盖
     happy_timeout（秒）、beyond_caps(request)（把请求改成 schema 合法但超出能力）
+    admin_token：实现有管理接口（drain，目前只有调度服务）时设置，跑「管理接口」那一组；不设置就跳过那一组
 """
 
 import copy
@@ -21,6 +22,7 @@ import tow_api
 class ContractSuite:
     happy_timeout = 30.0
     schema = None
+    admin_token = None
 
     # ------------------------------------------------------------ 工具
 
@@ -172,9 +174,23 @@ class ContractSuite:
     # ------------------------------------------------------------ 查询 / 取消不存在的任务
 
     def test_unknown_job(self):
-        for method in ("GET", "DELETE"):
+        # GET 没有的任务：404 not_found；DELETE 没有的任务：封住 id 后回 404 fenced（见下一条）
+        for method, code in (("GET", "not_found"), ("DELETE", "fenced")):
             status, body = self.client().call(method, "/v1/jobs/no-such-job-" + uuid.uuid4().hex[:6])
-            self.assertError(status, body, 404, "not_found")
+            self.assertError(status, body, 404, code)
+
+    def test_cancel_of_unknown_id_fences_it(self):
+        # DELETE 一个还没有的 id：回 404 fenced（明确的封号确认），并且这个 id 之后不能再提交（409）。
+        # 调用方只凭 fenced 确认「还在路上的旧提交」不会在它确认之后再入队；普通 404 not_found 不算
+        req = self.make_request(self.new_id())
+        status, body = self.client().call("DELETE", "/v1/jobs/" + req["id"])
+        self.assertError(status, body, 404, "fenced")
+        status, body = self.client().call("DELETE", "/v1/jobs/" + req["id"])
+        self.assertError(status, body, 404, "fenced")         # 重复 DELETE 幂等
+        status, body = self.client().call("POST", "/v1/jobs", req)
+        self.assertError(status, body, 409, "id_conflict")
+        status, body = self.client().call("GET", "/v1/jobs/" + req["id"])
+        self.assertError(status, body, 404, "not_found")
 
     # ------------------------------------------------------------ 跑完 / 取消
 
@@ -204,6 +220,117 @@ class ContractSuite:
         status, again = self.client().call("DELETE", "/v1/jobs/" + req["id"])
         self.assertEqual(status, 200, again)
         self.assertEqual(again["state"], "cancelled")
+
+    # ------------------------------------------------------------ 管理接口：drain（暂停接单）
+
+    def _need_admin(self):
+        if not self.admin_token:
+            self.skipTest("这个实现没有管理接口")
+        self.addCleanup(self._undrain_quietly)
+
+    def _undrain_quietly(self):
+        # addCleanup 在 tearDown 之后跑，服务可能已经停了
+        try:
+            self.client(token=self.admin_token).call("DELETE", "/v1/admin/drain")
+        except OSError:
+            pass
+
+    def drain_status(self):
+        status, body = self.client(token=self.admin_token).call("GET", "/v1/admin/drain")
+        self.assertEqual(status, 200, body)
+        self.assertSchema(body, "DrainStatus")
+        return body
+
+    def wait_drain(self, pred, timeout=None):
+        deadline = time.time() + (timeout or self.happy_timeout)
+        st = None
+        while time.time() < deadline:
+            st = self.drain_status()
+            if pred(st):
+                return st
+            time.sleep(0.1)
+        self.fail("drain 状态在时限内没有到预期，最后：%s" % st)
+
+    def test_admin_needs_admin_token(self):
+        self._need_admin()
+        for method in ("GET", "POST", "DELETE"):
+            status, body = _call_without_auth(self.base_url, method, "/v1/admin/drain", None)
+            self.assertError(status, body, 401, "unauthorized")
+            status, body = self.client(token="wrong-token").call(method, "/v1/admin/drain")
+            self.assertError(status, body, 401, "unauthorized")
+            # 调用方（Jellyfin 插件）的令牌不能切 drain
+            status, body = self.client().call(method, "/v1/admin/drain", {} if method == "POST" else None)
+            self.assertError(status, body, 403, "forbidden")
+        self.assertFalse(self.drain_status()["draining"])
+        # 管理令牌也不能当调用方令牌用
+        admin = self.client(token=self.admin_token)
+        req = self.make_request(self.new_id())
+        for method, path, body in (("GET", "/v1/capabilities", None), ("POST", "/v1/jobs", req),
+                                   ("GET", "/v1/jobs/" + req["id"], None), ("DELETE", "/v1/jobs/" + req["id"], None)):
+            status, data = admin.call(method, path, body)
+            self.assertError(status, data, 403, "forbidden")
+        status, data = self.client().call("GET", "/v1/jobs/" + req["id"])
+        self.assertError(status, data, 404, "not_found")
+
+    def test_drain_rejects_new_jobs_then_resumes(self):
+        self._need_admin()
+        admin = self.client(token=self.admin_token)
+        before = self.make_request(self.new_id())
+        status, job = self.client().call("POST", "/v1/jobs", before)
+        self.assertEqual(status, 202, job)
+
+        status, st = admin.call("POST", "/v1/admin/drain", {"reason": "contract"})
+        self.assertEqual(status, 200, st)
+        self.assertSchema(st, "DrainStatus")
+        self.assertTrue(st["draining"])
+        self.assertEqual(st["reason"], "contract")
+        # 幂等：再开一次不改起始时间和原因
+        status, again = admin.call("POST", "/v1/admin/drain", {"reason": "other"})
+        self.assertEqual(status, 200, again)
+        self.assertEqual((again["since"], again["reason"]), (st["since"], "contract"))
+
+        new = self.make_request(self.new_id())
+        status, body = self.client().call("POST", "/v1/jobs", new)
+        self.assertError(status, body, 503, "draining")
+        self.assertTrue(body["error"]["retryable"], "draining 要能按稍后重试处理")
+        status, body = self.client().call("GET", "/v1/jobs/" + new["id"])
+        self.assertError(status, body, 404, "not_found")
+        # 已有任务的幂等重交不受影响
+        status, same = self.client().call("POST", "/v1/jobs", copy.deepcopy(before))
+        self.assertEqual(status, 200, same)
+        status, caps = self.client().call("GET", "/v1/capabilities")
+        self.assertEqual(status, 200, caps)
+        self.assertSchema(caps, "Capabilities")
+        self.assertFalse(caps["accepting"])
+        self.assertIn("draining", caps["health_reasons"])
+
+        status, st = admin.call("DELETE", "/v1/admin/drain")
+        self.assertEqual(status, 200, st)
+        self.assertSchema(st, "DrainStatus")
+        self.assertFalse(st["draining"])
+        self.assertIsNone(st["since"])
+        status, again = admin.call("DELETE", "/v1/admin/drain")
+        self.assertEqual(status, 200, again)
+        status, job = self.client().call("POST", "/v1/jobs", new)
+        self.assertEqual(status, 202, job)
+
+    def test_drain_status_reports_running_job_until_it_ends(self):
+        self._need_admin()
+        req = self.make_request(self.new_id(), slow=True)
+        status, job = self.client().call("POST", "/v1/jobs", req)
+        self.assertEqual(status, 202, job)
+        self.wait_state(req["id"], ("running", "verifying"))
+        status, st = self.client(token=self.admin_token).call("POST", "/v1/admin/drain", {})
+        self.assertEqual(status, 200, st)
+        self.assertFalse(st["idle"], st)
+        self.assertFalse(st["drained"], st)
+        self.assertGreaterEqual(st["running"], 1)
+        self.assertIn(req["id"], [j["id"] for j in st["active_jobs"]])
+        status, _ = self.client().call("DELETE", "/v1/jobs/" + req["id"])
+        self.assertEqual(status, 200)
+        st = self.wait_drain(lambda s: s["idle"])
+        self.assertTrue(st["drained"], st)
+        self.assertEqual(st["running"], 0)
 
 
 def _raw(base_url, method, path, data, token=None):

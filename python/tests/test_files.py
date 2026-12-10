@@ -5,11 +5,20 @@ import hashlib
 import os
 import shutil
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
 
 import tow_files
+
+
+def _wait(pred, timeout=2.0):
+    deadline = time.time() + timeout
+    while not pred():
+        if time.time() > deadline:
+            raise AssertionError("等不到条件成立")
+        time.sleep(0.01)
 
 
 def _raise(err):
@@ -172,6 +181,28 @@ class Server(unittest.TestCase):
         self.assertTrue(seen)
         self.assertEqual(tow_files.probe_out(url), "exists")
         self.assertEqual([n for n in os.listdir(self.out)], [name], "不留临时文件")
+
+    def test_active_uploads_counted(self):
+        # drain 判空闲要知道有没有上传正在往存储写：PUT 期间算 1，结束（成功或失败）回到 0
+        self.assertEqual(self.srv.active_uploads(), 0)
+        seen = []
+
+        def during(_sent, _total):
+            if seen:
+                return
+            deadline = time.time() + 2
+            while self.srv.active_uploads() < 1 and time.time() < deadline:
+                time.sleep(0.01)
+            seen.append(self.srv.active_uploads())
+
+        tow_files.upload(tow_files.join(self.base + "out/", self.basename + ".mp4"), self._local("x.mp4", 3 * 1024 * 1024),
+                         progress=during)
+        self.assertEqual(seen[:1], [1])
+        _wait(lambda: self.srv.active_uploads() == 0)
+        with self.assertRaises(tow_files.TransferError):
+            tow_files.upload(tow_files.join(self.base + "out/", self.basename + ".mp4"), self._local("y.mp4", 10),
+                             sha256="0" * 64)
+        _wait(lambda: self.srv.active_uploads() == 0)
 
     def test_upload_never_overwrites(self):
         name = self.basename + ".chi.srt"

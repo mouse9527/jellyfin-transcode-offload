@@ -107,7 +107,24 @@ class FileServer(ThreadingHTTPServer):
         self.space_margin = int(space_margin)
         self.publish_lock = threading.Lock()
         self.publish_guard = publish_guard or self._default_guard
+        self._uploads = 0
+        self._uploads_lock = threading.Lock()
         super().__init__(addr, _FileHandler)
+
+    def active_uploads(self):
+        """正在往存储里写的上传（PUT）个数：写临时文件、校验、发布都算，结束（成功或失败）才减（drain 判空闲用）。"""
+        with self._uploads_lock:
+            return self._uploads
+
+    @contextmanager
+    def _uploading(self):
+        with self._uploads_lock:
+            self._uploads += 1
+        try:
+            yield
+        finally:
+            with self._uploads_lock:
+                self._uploads -= 1
 
     @contextmanager
     def _default_guard(self, token):
@@ -147,7 +164,8 @@ class _FileHandler(BaseHTTPRequestHandler):
         self._serve_file(head=True)
 
     def do_PUT(self):
-        self._put()
+        with self.server._uploading():
+            self._put()
 
     def _done(self, method, token, status):
         tow_api.log("files", method, redact(token), status)

@@ -22,6 +22,9 @@ public sealed class TranscodeServiceException : Exception
     public int? Status { get; }
     public string Code { get; }
     public bool Retryable { get; }
+
+    /// <summary>转码服务暂停接单（调度服务的 drain，503 draining）：稍后用同一个 id 重交，不算失败。</summary>
+    public bool IsDraining => Status == 503 && string.Equals(Code, JobStateMachine.DrainingCode, StringComparison.Ordinal);
 }
 
 /// <summary>插件只依赖这个接口（多态：我们的实现是 k8s 调度服务 + 小米 14，以后可换 GPU 节点等）。</summary>

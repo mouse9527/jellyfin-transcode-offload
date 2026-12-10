@@ -691,6 +691,7 @@ class Worker:
         self.state_file = os.path.join(cfg["state_dir"], "jobs.json")
         self.jobs = {}
         self.parts = {}            # job_id -> 本任务创建的 .part / staging 目录（重启后清理用）
+        self.fenced = {}           # job_id -> 时间：DELETE 过但当时没有的 id，之后不许再提交（409），见 cancel_job
         self.cancel_flags = {}
         self.current = None
         self.stopping = False
@@ -714,6 +715,7 @@ class Worker:
             return
         self.jobs = data.get("jobs", {})
         self.parts = data.get("parts", {})
+        self.fenced = data.get("fenced", {})
         now = tow_api.utc_now()
         for job in self.jobs.values():
             if job["state"] in ("running", "verifying"):
@@ -728,9 +730,11 @@ class Worker:
                     if j["state"] in tow_api.TERMINAL_STATES and _ts(j["updated_at"]) < cutoff]:
             self.jobs.pop(jid, None)
             self.parts.pop(jid, None)
+        for jid in [j for j, t in self.fenced.items() if t < cutoff]:
+            self.fenced.pop(jid, None)
         tmp = self.state_file + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"jobs": self.jobs, "parts": self.parts}, f, ensure_ascii=False)
+            json.dump({"jobs": self.jobs, "parts": self.parts, "fenced": self.fenced}, f, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.state_file)
@@ -937,6 +941,8 @@ class Worker:
                 if tow_api.same_request(existing["request"], request):
                     return 200, copy.deepcopy(existing)
                 raise tow_api.ApiError(409, "id_conflict", "id 已被另一份请求占用")
+            if request["id"] in self.fenced:
+                raise tow_api.ApiError(409, "id_conflict", "这个 id 已经被取消过，不能再提交")
         reason = tow_api.target_unsupported_reason(request["target"], self.cfg["capabilities"])
         if reason:
             raise tow_api.ApiError(422, "unsupported_target", reason)
@@ -949,6 +955,8 @@ class Worker:
         with self.lock:
             if request["id"] in self.jobs:  # 并发提交同一个 id
                 return self.submit(request)
+            if request["id"] in self.fenced:   # 校验期间被取消了（DELETE 先到）：不入队
+                raise tow_api.ApiError(409, "id_conflict", "这个 id 已经被取消过，不能再提交")
             if self._full():
                 raise tow_api.ApiError(503, "busy", "正在跑别的任务", True)
             job = tow_api.new_job(copy.deepcopy(request), assigned_to=self.cfg["instance"])
@@ -966,7 +974,11 @@ class Worker:
         with self.lock:
             job = self.jobs.get(job_id)
             if job is None:
-                return None
+                # 没有这个任务：封住这个 id（持久化），之后同 id 的提交一律 409。
+                # 调度服务据此确认「还在路上的旧提交」不会在它放行（drain 判空闲）之后再入队
+                self.fenced[job_id] = time.time()
+                self._save()
+                raise tow_api.fenced_error()      # 封住、落盘之后才回 404 fenced
             if job["state"] == "queued":
                 self._finish(job, "cancelled", {"code": "cancelled", "message": "调用方取消", "retryable": False})
             elif job["state"] in ("running", "verifying"):

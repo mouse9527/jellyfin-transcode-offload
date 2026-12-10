@@ -29,6 +29,12 @@ public sealed class OffloadEngine : IDisposable
     private JobLedger? _ledger;
     private DateTime _lastScanRequest = DateTime.MinValue;
 
+    // 这一轮（扫描 / 跟踪 / 页面重试）已经收到过 503 draining：后面的提交不再发请求，直接按稍后重试处理
+    private bool _serviceDraining;
+
+    // 已经记过一条「转码服务暂停接单」日志：drain 期间不重复记，恢复时记一条
+    private bool _drainLogged;
+
     public OffloadEngine(ILibraryManager library, IHttpClientFactory httpFactory, FfprobeRunner ffprobe, VersionLinker linker, ILogger<OffloadEngine> logger)
     {
         _library = library;
@@ -116,6 +122,7 @@ public sealed class OffloadEngine : IDisposable
             });
 
             var submitted = 0;
+            _serviceDraining = false;
             for (var i = 0; i < items.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -123,7 +130,9 @@ public sealed class OffloadEngine : IDisposable
                 {
                     try
                     {
-                        if (await ConsiderAsync(video, rules, cfg, service, submitted < cfg.MaxSubmitPerRun, ct).ConfigureAwait(false))
+                        // 服务暂停接单时这一轮不再提交新片（下一轮扫描再看）；已经被拒的那一个进台账等重试
+                        var maySubmit = submitted < cfg.MaxSubmitPerRun && !_serviceDraining;
+                        if (await ConsiderAsync(video, rules, cfg, service, maySubmit, ct).ConfigureAwait(false))
                         {
                             submitted++;
                         }
@@ -252,12 +261,13 @@ public sealed class OffloadEngine : IDisposable
             return false; // 这一轮提交数到上限了，下一轮再说
         }
 
-        await SubmitAsync(entry, service, ct).ConfigureAwait(false);
+        var counted = await SubmitAsync(entry, service, ct).ConfigureAwait(false);
         Ledger.Upsert(entry);
-        return true;
+        return counted;
     }
 
-    private async Task SubmitAsync(LedgerEntry entry, ITranscodeService service, CancellationToken ct)
+    /// <returns>false：转码服务暂停接单（drain），没交上，已按稍后重试处理（不算这一轮的提交数）。</returns>
+    private async Task<bool> SubmitAsync(LedgerEntry entry, ITranscodeService service, CancellationToken ct)
     {
         var request = new JobRequest
         {
@@ -268,17 +278,47 @@ public sealed class OffloadEngine : IDisposable
             Priority = entry.Priority,
         };
         var now = DateTime.UtcNow;
+        if (_serviceDraining)
+        {
+            JobStateMachine.ApplyServiceDraining(entry, now);
+            return false;
+        }
+
         try
         {
             var remote = await service.SubmitAsync(request, ct).ConfigureAwait(false);
             JobStateMachine.ApplyRemote(entry, remote, now, Config.MaxAttempts);
             _logger.LogInformation("已提交离线转码 {Path} → {Label}（{Id}）", entry.SourcePath, entry.Label, entry.JobId);
+            if (_drainLogged)
+            {
+                _drainLogged = false;
+                _logger.LogInformation("转码服务已恢复接单");
+            }
+        }
+        catch (TranscodeServiceException ex) when (ex.IsDraining)
+        {
+            // 暂停接单不是失败：不记错误码、不加次数、不打警告，稍后用同一个 id 重交
+            _serviceDraining = true;
+            JobStateMachine.ApplyServiceDraining(entry, now);
+            if (!_drainLogged)
+            {
+                _drainLogged = true;
+                _logger.LogInformation("转码服务暂停接单（drain），提交改为稍后重试（{Minutes} 分钟后再交）", JobStateMachine.SubmitRetryBackoff.TotalMinutes);
+            }
+            else
+            {
+                _logger.LogDebug("转码服务仍在暂停接单，{Path} 稍后重交", entry.SourcePath);
+            }
+
+            return false;
         }
         catch (TranscodeServiceException ex)
         {
             JobStateMachine.ApplySubmitError(entry, ex.Code, ex.Message, ex.Retryable, now);
             _logger.LogWarning("提交 {Path} 失败：{Code} {Message}", entry.SourcePath, ex.Code, ex.Message);
         }
+
+        return true;
     }
 
     // ------------------------------------------------------------------ 跟踪：查进度、校验、挂版本、到点重试
@@ -297,6 +337,7 @@ public sealed class OffloadEngine : IDisposable
             var service = CreateService();
             var now = DateTime.UtcNow;
             var waitingForIndex = false;
+            _serviceDraining = false;
             foreach (var e in Ledger.Entries())
             {
                 ct.ThrowIfCancellationRequested();
@@ -586,6 +627,7 @@ public sealed class OffloadEngine : IDisposable
             else
             {
                 JobStateMachine.PrepareResubmit(e, now, force: true);
+                _serviceDraining = false;
                 await SubmitAsync(e, CreateService(), ct).ConfigureAwait(false);
             }
 

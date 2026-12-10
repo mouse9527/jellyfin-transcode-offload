@@ -10,12 +10,14 @@ import tow_api
 import tow_scheduler
 
 CALLER_TOKEN = "caller-token"
+ADMIN_TOKEN = "admin-token"
 WORKER_TOKEN = "worker-token"
 PATH_MAP = [{"caller": "/media/videostation", "worker": "/mnt/nas/VideoStation"}]
 
 
 class Env:
-    def __init__(self, n_workers=2, run_s=0.3, fake_cls=None, worker_extra=None, **cfg_over):
+    def __init__(self, n_workers=2, run_s=0.3, fake_cls=None, worker_extra=None, admin=True, **cfg_over):
+        self.admin_tokens = [ADMIN_TOKEN] if admin else []
         self.tmp = tempfile.mkdtemp(prefix="tow-sched-")
         self.fakes = {}
         self.fake_srv = {}
@@ -38,9 +40,10 @@ class Env:
         self.start()
 
     def start(self):
-        self.sched, self.srv = tow_scheduler.start(self.cfg, tokens=[CALLER_TOKEN])
+        self.sched, self.srv = tow_scheduler.start(self.cfg, tokens=[CALLER_TOKEN], admin_tokens=self.admin_tokens)
         self.base_url = "http://127.0.0.1:%d" % self.srv.server_address[1]
         self.client = tow_api.Client(self.base_url, CALLER_TOKEN)
+        self.admin = tow_api.Client(self.base_url, ADMIN_TOKEN)
 
     def stop_scheduler(self):
         self.sched.stop_event.set()

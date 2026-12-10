@@ -8,7 +8,12 @@ backend 需要实现：
     capabilities() -> dict
     submit(request: dict) -> tuple[int, dict]        # 202 新建 / 200 幂等重复；冲突等用 ApiError
     get_job(job_id: str) -> dict | None
-    cancel_job(job_id: str) -> dict | None
+    cancel_job(job_id: str) -> dict | None           # 没有这个任务：封住 id 后 raise fenced_error()（404 fenced）
+
+管理接口（可选，只有配置了管理令牌才开；目前只有调度服务实现）：
+    drain_status() -> dict                           # GET    /v1/admin/drain
+    set_drain(on: bool, reason: str | None) -> dict  # POST / DELETE /v1/admin/drain
+管理令牌和调用方令牌分开：调用方令牌访问 /v1/admin/* 回 403，管理令牌访问其它接口也回 403。
 """
 
 import hmac
@@ -48,15 +53,30 @@ def log(*parts):
 
 
 class ApiError(Exception):
-    def __init__(self, status, code, message, retryable=False):
+    def __init__(self, status, code, message, retryable=False, headers=None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
         self.retryable = retryable
+        self.headers = headers or {}
 
     def body(self):
         return error_body(self.code, self.message, self.retryable)
+
+
+FENCED_CODE = "fenced"
+
+
+def fenced_error():
+    """DELETE 一个还没有的 id：实现方先把 id 封住（持久化，之后同 id 的提交一律 409），再回 404 fenced。
+    调用方只认这个错误码作为「封号确认」；普通的 404 not_found（例如还不会封号的旧版 worker）不算。"""
+    return ApiError(404, FENCED_CODE, "没有这个任务；这个 id 已封住，之后同 id 的提交会被拒（409 id_conflict）")
+
+
+def is_fenced(err):
+    """客户端拿到的错误是不是明确的封号确认（404 + code=fenced）。"""
+    return isinstance(err, ClientError) and err.status == 404 and err.code == FENCED_CODE
 
 
 def error_body(code, message, retryable=False):
@@ -251,6 +271,16 @@ def new_job(request, now=None, assigned_to=None):
 
 # ---------------------------------------------------------------- 令牌
 
+def read_optional_token(path=None, env=None):
+    """和 read_token 一样，但都没有时返回 None（可选的令牌，例如管理令牌）。"""
+    try:
+        return read_token(path, env)
+    except RuntimeError:
+        return None
+    except FileNotFoundError:
+        return None
+
+
 def read_token(path=None, env=None):
     """先看环境变量，再读文件；去掉首尾空白。都没有就报错（不允许无令牌运行）。"""
     if env and os.environ.get(env):
@@ -266,16 +296,24 @@ def read_token(path=None, env=None):
 # ---------------------------------------------------------------- HTTP
 
 _JOB_PATH = re.compile(r"^/v1/jobs/([^/]+)$")
+ADMIN_PREFIX = "/v1/admin/"
+ADMIN_METHODS = ("drain_status", "set_drain")
 
 
 class ApiServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, backend, tokens, schema):
+    def __init__(self, addr, backend, tokens, schema, admin_tokens=None):
         self.tokens = [t.encode() for t in tokens if t]
         if not self.tokens:
             raise ValueError("至少要一个令牌")
+        self.admin_tokens = [t.encode() for t in (admin_tokens or []) if t]
+        if set(self.admin_tokens) & set(self.tokens):
+            # 同一个令牌两种身份 = 调用方也能切 drain，不允许
+            raise ValueError("管理令牌不能和调用方令牌相同")
+        if self.admin_tokens and not all(callable(getattr(backend, m, None)) for m in ADMIN_METHODS):
+            raise ValueError("后端没有实现管理接口（%s）" % ", ".join(ADMIN_METHODS))
         self.backend = backend
         self.schema = schema
         super().__init__(addr, _Handler)
@@ -309,15 +347,21 @@ class _Handler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             # 先把请求体读完再回应（包括 401），否则关连接时对端可能收到 RST 而读不到响应
             self._raw_body = self._drain_body()
-            if not self._authorized():
+            role = self._role()
+            if role is None:
                 status = 401
                 self._send(401, error_body("unauthorized", "需要有效的 Bearer 令牌"), {"WWW-Authenticate": "Bearer"})
                 return
-            status, body = self._route(method, path)
+            if path.startswith(ADMIN_PREFIX):
+                status, body = self._route_admin(method, path, role)
+            elif role != "caller":
+                raise ApiError(403, "forbidden", "管理令牌只能用于 %s*" % ADMIN_PREFIX)
+            else:
+                status, body = self._route(method, path)
             self._send(status, body)
         except ApiError as e:
             status = e.status
-            self._send(e.status, e.body())
+            self._send(e.status, e.body(), e.headers)
         except Exception as e:  # noqa: BLE001 —— 任何异常都要回一个合规的错误体
             status = 500
             log("内部错误", method, self.path, repr(e))
@@ -325,15 +369,42 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             log(method, urlsplit(self.path).path, status)
 
-    def _authorized(self):
+    def _role(self):
+        """"caller" / "admin" / None。每个令牌都比一遍（常量时间），不因先匹配到就提前返回。"""
         h = self.headers.get("Authorization", "")
         if not h.startswith("Bearer "):
-            return False
+            return None
         got = h[len("Bearer "):].strip().encode()
-        ok = False
+        caller = admin = False
         for t in self.server.tokens:
-            ok = hmac.compare_digest(got, t) or ok
-        return ok
+            caller = hmac.compare_digest(got, t) or caller
+        for t in self.server.admin_tokens:
+            admin = hmac.compare_digest(got, t) or admin
+        if caller:
+            return "caller"
+        if admin:
+            return "admin"
+        return None
+
+    def _route_admin(self, method, path, role):
+        if not self.server.admin_tokens:
+            raise ApiError(404, "not_found", "没有这个接口（管理接口没有启用：没配管理令牌）")
+        if role != "admin":
+            raise ApiError(403, "forbidden", "需要管理令牌")
+        backend = self.server.backend
+        if path == ADMIN_PREFIX + "drain":
+            if method == "GET":
+                return 200, backend.drain_status()
+            if method == "POST":
+                req = self._read_json() if self._raw_body else {}
+                errs = self.server.schema.validate(req, "DrainRequest")
+                if errs:
+                    raise ApiError(400, "bad_request", "; ".join(errs[:10]))
+                return 200, backend.set_drain(True, req.get("reason"))
+            if method == "DELETE":
+                return 200, backend.set_drain(False, None)
+            raise ApiError(405, "bad_request", "只支持 GET / POST / DELETE")
+        raise ApiError(404, "not_found", "没有这个接口")
 
     def _route(self, method, path):
         backend = self.server.backend
@@ -395,9 +466,10 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def start_server(backend, host, port, tokens, schema=None):
-    """起服务（后台线程），返回 server；server.server_address 是实际端口（port=0 时随机）。"""
-    srv = ApiServer((host, port), backend, tokens, schema or Schema())
+def start_server(backend, host, port, tokens, schema=None, admin_tokens=None):
+    """起服务（后台线程），返回 server；server.server_address 是实际端口（port=0 时随机）。
+    admin_tokens 非空才开管理接口（/v1/admin/*）。"""
+    srv = ApiServer((host, port), backend, tokens, schema or Schema(), admin_tokens)
     t = threading.Thread(target=srv.serve_forever, name="tow-http", daemon=True)
     t.start()
     return srv
@@ -468,3 +540,13 @@ class Client:
 
     def cancel(self, job_id):
         return self._ok("DELETE", "/v1/jobs/" + job_id)[1]
+
+    # 管理接口（要管理令牌）
+    def drain_status(self):
+        return self._ok("GET", ADMIN_PREFIX + "drain")[1]
+
+    def drain(self, reason=None):
+        return self._ok("POST", ADMIN_PREFIX + "drain", {"reason": reason} if reason else {})[1]
+
+    def undrain(self):
+        return self._ok("DELETE", ADMIN_PREFIX + "drain")[1]

@@ -56,6 +56,7 @@ class FakeBackend:
         self.reject_next = None        # (status, code, retryable)：下一次提交直接拒绝
         self.submits = []              # 收到的请求（测试检查路径映射用）
         self.cancels = []
+        self.fenced = set()            # DELETE 过但当时没有的 id：之后不许再提交（409）
 
     # ---------------------------------------------------------- 推进
 
@@ -145,6 +146,8 @@ class FakeBackend:
                     self._advance(existing)
                     return 200, copy.deepcopy(existing)
                 raise tow_api.ApiError(409, "id_conflict", "id 已被另一份请求占用")
+            if request["id"] in self.fenced:
+                raise tow_api.ApiError(409, "id_conflict", "这个 id 已经被取消过，不能再提交")
             reason = tow_api.target_unsupported_reason(request["target"], default_caps())
             if reason:
                 raise tow_api.ApiError(422, "unsupported_target", reason)
@@ -179,7 +182,8 @@ class FakeBackend:
         with self.lock:
             job = self.jobs.get(job_id)
             if job is None:
-                return None
+                self.fenced.add(job_id)
+                raise tow_api.fenced_error()
             self._advance(job)
             self.cancels.append(job_id)
             if job["state"] not in tow_api.TERMINAL_STATES:
