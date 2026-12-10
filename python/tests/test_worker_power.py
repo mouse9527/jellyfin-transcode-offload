@@ -339,8 +339,8 @@ class PostEncodeVerify(PushHarness):
         jumped = []
         orig = self.worker._probe
 
-        def probe(path):
-            out = orig(path)
+        def probe(path, **kw):
+            out = orig(path, **kw)
             if path.endswith(".mp4.part"):          # 校验成品时：源端停更，本机时钟走过截止点
                 jumped.append(path)
                 self.worker.clock = lambda: time.monotonic() + 1000
