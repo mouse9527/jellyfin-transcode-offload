@@ -315,6 +315,9 @@ class Space(unittest.TestCase):
     def test_off_by_default(self):
         self.assertEqual(tow_scheduler.DEFAULT_CONFIG["space"]["min_free_bytes"], 0)
 
+    def stored_request(self, job_id):
+        return json.loads(self.env.sched.store.q("SELECT request FROM jobs WHERE id=?", (job_id,))[0]["request"])
+
     def test_same_id_retry_with_or_without_duration_is_same_job(self):
         # 片长只是估空间的提示，不参与「同一个 id 是不是同一份请求」的比较（审查：升级插件后重交不能 409）
         self.free[0] = 0                                    # 都留在队里，状态好判断
@@ -322,15 +325,31 @@ class Space(unittest.TestCase):
         self.assertEqual(call("POST", "/v1/jobs", self.req("h-1"))[0], 202)                  # 旧版插件：没有片长
         status, job = call("POST", "/v1/jobs", self.req("h-1", duration=7200))               # 升级后带片长重交
         self.assertEqual((status, job["id"], job["state"]), (200, "h-1", "queued"), job)
-        self.assertNotIn("duration_s", job["request"]["source"], "库里留第一次交的那份")
-        self.assertEqual(call("POST", "/v1/jobs", self.req("h-2", duration=7200))[0], 202)  # 反过来：先带后不带
+        self.assertEqual(job["request"]["source"]["duration_s"], 7200, "补记的片长另存，回显时补回")
+        self.assertNotIn("duration_s", self.stored_request("h-1")["source"])
+        status, job = call("POST", "/v1/jobs", self.req("h-2", duration=7200))               # 反过来：先带后不带
+        self.assertEqual((status, job["request"]["source"]["duration_s"]), (202, 7200), "原样回显请求")
         self.assertEqual(call("POST", "/v1/jobs", self.req("h-2"))[0], 200)
         self.assertEqual(call("POST", "/v1/jobs", self.req("h-2", duration=60))[0], 200)
+        self.assertEqual(self.env.client.get("h-2")["request"]["source"]["duration_s"], 7200, "以第一次的片长为准")
         changed = self.req("h-2", duration=7200)
         changed["target"]["video"]["bitrate_kbps"] = 20000                                   # 别的字段不同：仍是 409
         status, err = call("POST", "/v1/jobs", changed)
         self.assertEqual((status, err["error"]["code"]), (409, "id_conflict"))
         self.assertEqual(self.env.fakes["phone-a"].submits, [])
+
+    def test_duration_stored_apart_from_request(self):
+        # jobs.request 不带片长（带库回退到旧版时，插件去掉片长重交要能和库里这份逐字相同），片长另存 job_hints；
+        # 估空间时用另存的片长（只按 unknown_duration_s 估的话，这里两个都派不出去）
+        self.free[0] = self.MIN_FREE + self.estimate(600)
+        self.env.client.submit(self.req("hs-1", duration=600))
+        stored = self.stored_request("hs-1")
+        self.assertNotIn("duration_s", stored["source"])
+        self.assertTrue(tow_api.same_request(stored, self.req("hs-1")))
+        self.assertEqual(self.env.wait("hs-1", lambda j: j["state"] in TERMINAL)["state"], "succeeded")
+        self.env.sched.store.x("UPDATE jobs SET updated_at='2000-01-01T00:00:00Z' WHERE id='hs-1'")
+        self.env.sched.prune(time.time())
+        self.assertEqual(self.env.sched.store.q("SELECT * FROM job_hints WHERE job_id='hs-1'"), [], "任务清掉后片长也清掉")
 
     def test_without_hints_does_not_touch_input(self):
         r = self.req("h-3", duration=5)

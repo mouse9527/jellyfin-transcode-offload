@@ -144,5 +144,31 @@ class LegacyCompat(unittest.TestCase):
             s.store.db.close()
 
 
+    def test_rollback_after_new_scheduler_took_job_with_duration(self):                # 审查：新版带片长接单、应答丢了，带库回退
+        # 新版接了带片长的 nb-1（插件没收到应答），然后带着库回退到旧版。插件用同一个 id 重交：带片长 → 旧版 400；
+        # 去掉片长再交 → 旧版拿库里那份逐字比较，相同，回 200 找回原任务（不是 409）
+        with_hint = sf.request("nb-1", name="Nb (2020)")
+        with_hint["source"]["duration_s"] = 7200.0
+        plain = sf.request("nb-1", name="Nb (2020)")
+        s = tow_scheduler.Scheduler(tow_scheduler.merge(tow_scheduler.DEFAULT_CONFIG, self.cfg(paused=True)))
+        try:
+            self.assertEqual(s.submit(with_hint)[0], 202)
+        finally:
+            s.store.db.close()
+        out = self.legacy([["validate", with_hint], ["validate", plain], ["submit", plain], ["get", "nb-1"]], paused=True)
+        self.assertIn("duration_s", out["validate"][0][0])
+        self.assertEqual(out["validate"][1], [])
+        self.assertEqual(out["submit"], [200], "旧版认出是同一份请求，找回原任务")
+        self.assertEqual(out["get"]["nb-1"]["state"], "queued")
+        self.assertEqual(out["get"]["nb-1"]["request"], plain)
+        # 再升回新版：片长还在（另存的表旧版不动），带片长重交照样 200
+        s = tow_scheduler.Scheduler(tow_scheduler.merge(tow_scheduler.DEFAULT_CONFIG, self.cfg(paused=True)))
+        try:
+            status, job = s.submit(with_hint)
+            self.assertEqual((status, job["request"]["source"]["duration_s"]), (200, 7200.0))
+        finally:
+            s.store.db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

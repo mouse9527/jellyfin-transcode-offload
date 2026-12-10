@@ -1324,7 +1324,7 @@ class Worker:
             raise JobFailure("output_exists", "成品已存在：%s" % final)
         self._claim_part(job["id"], part)
 
-        probe = self._probe(src)
+        probe = self._probe(src, guard=lambda: self._guard(job["id"]))   # 经 HTTP 读原片可能卡住：等的时候也守住读数和电量
         if probe is None:
             raise JobFailure("unsupported_source" if kind == "path" else "source_unreachable",
                              "ffprobe 读不了原片", kind != "path")

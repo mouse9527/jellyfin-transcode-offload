@@ -355,10 +355,10 @@ class PostEncodeVerify(PushHarness):
         self.assertFalse([n for n in os.listdir(d) if n.endswith(".mp4") or n.endswith(".part")], os.listdir(d))
 
 
-    def slow_verify_probe(self):
-        """校验成品的 ffprobe 睡 60 秒（读大文件很慢）；返回它写 pid 的标记文件。"""
+    def slow_verify_probe(self, which="--sleep-part"):
+        """校验成品（--sleep-part）或读原片（--sleep-source）的 ffprobe 睡 60 秒；返回任务请求和 ffprobe 的 pid。"""
         marker = os.path.join(self.env.tmp, "probe.pid")
-        self.worker.cfg["ffprobe"] = list(self.worker.cfg["ffprobe"]) + ["--sleep-part", "60", "--marker", marker]
+        self.worker.cfg["ffprobe"] = list(self.worker.cfg["ffprobe"]) + [which, "60", "--marker", marker]
         self.env.set_ctl(slow_seconds=0.5)
         self.fresh()
         _, _, req = self.submit(slow=True)
@@ -382,6 +382,20 @@ class PostEncodeVerify(PushHarness):
         t0 = time.time()
         self.fresh(level=30)                                # ffprobe 还在跑：电量到下限
         self.assert_probe_aborted(req, pid, "battery_low", t0)
+
+    def test_battery_low_while_source_probe_running(self):
+        # 原片探测（经 HTTP 读原片可能卡住）也一样：ffprobe 还没返回就按 battery_low 中止，不等 600 秒、不报 ffmpeg_failed
+        req, pid = self.slow_verify_probe("--sleep-source")
+        t0 = time.time()
+        self.fresh(level=30)
+        self.assert_probe_aborted(req, pid, "battery_low", t0)
+        self.assertEqual(self.env.ffmpeg_calls(), [], "还没开始编码")
+
+    def test_stale_while_source_probe_running(self):
+        req, pid = self.slow_verify_probe("--sleep-source")
+        t0 = time.time()
+        self.worker.clock = lambda: time.monotonic() + 1000
+        self.assert_probe_aborted(req, pid, "device_stale", t0)
 
     def test_stale_while_verify_probe_running(self):
         req, pid = self.slow_verify_probe()

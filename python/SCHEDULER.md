@@ -167,7 +167,7 @@ drain 挡不住的：直接 `kubectl exec` 进调度服务改库、或手动往 
 **回退到 `617364b` 的调度服务**：新表（`holds`、`power_aborts` 等）旧代码不读，库可以原样保留，旧版能打开（CI 里用原样拷贝的旧代码测过，
 见 `tests/test_scheduler_compat.py`）。但旧版看不到挂起：**挂起的任务会变回普通排队任务、会被派出去**。所以回退时先用 `paused: true` 冻结启动旧版，
 回退前用 `GET /v1/admin/holds` 导出清单，再决定保留还是取消。新版也能打开旧版写的库（新表 `CREATE TABLE IF NOT EXISTS`，不用迁移）。
-**插件不用跟着回退**：0.2.0.0 插件提交时带 `source.duration_s`，旧版 schema 不认识、回 400（不入库）；插件收到 400 就去掉片长、用同一个 id 再交一次，旧版照常接（`tests/test_scheduler_compat.py` 用旧代码验证了「带片长校验不过、不带就接」，插件端见 `HttpTranscodeServiceTests.SubmitRetriesWithoutDurationOn400`）。反过来，0.2.0.0 之前的插件交过、没收到应答的任务，升级插件后带片长重交同一个 id：新版比较请求时不看 `duration_s`，回 200 取回已有任务，不回 409。
+**插件不用跟着回退**：0.2.0.0 插件提交时带 `source.duration_s`，旧版 schema 不认识、回 400（不入库）；插件收到 400 就去掉片长、用同一个 id 再交一次，旧版照常接（`tests/test_scheduler_compat.py` 用旧代码验证了「带片长校验不过、不带就接」，插件端见 `HttpTranscodeServiceTests.SubmitRetriesWithoutDurationOn400`）。反过来，0.2.0.0 之前的插件交过、没收到应答的任务，升级插件后带片长重交同一个 id：新版比较请求时不看 `duration_s`，回 200 取回已有任务，不回 409。新版接单时 `jobs.request` 里**不存**片长（另存 `job_hints` 表，旧版不读），所以新版接了带片长的任务、应答丢了、再带库回退到旧版，插件去掉片长重交，旧版拿库里那份逐字比较也相同，回 200 找回原任务（`test_rollback_after_new_scheduler_took_job_with_duration`）；再升回新版片长还在。
 
 测试：`tests/test_scheduler_contract.py`（契约测试，后面接两台假手机，含 drain 那组）、`tests/test_scheduler.py`（上表每一行）、
 `tests/test_scheduler_drain.py`（drain：拒绝新提交且不入库、和提交互斥、不派单、跑着的跑完、失败重排后不派、重启后保持、正在派 / 上传 / 待取消旧任务算不空闲、

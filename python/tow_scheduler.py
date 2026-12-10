@@ -248,7 +248,7 @@ def without_hints(req):
 
 def same_job(stored, request):
     """同一个 id 重交是不是同一份请求：比较时不看 source.duration_s。旧版插件交过、没收到应答，升级后带上片长重交，
-    或者反过来，都算同一份（回 200 取回已有任务，不回 409）；库里留第一次交的那份。"""
+    或者反过来，都算同一份（回 200 取回已有任务，不回 409）。jobs.request 本身不存片长（另存 job_hints，见 _submit_locked）。"""
     return tow_api.same_request(without_hints(stored), without_hints(request))
 
 
@@ -345,6 +345,10 @@ CREATE TABLE IF NOT EXISTS holds (
     reason TEXT NOT NULL,
     since TEXT NOT NULL,
     stops INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS job_hints (
+    job_id TEXT PRIMARY KEY,
+    duration_s REAL
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -596,6 +600,10 @@ class Scheduler:
         if rows:
             # 同一份请求重交只是取回已有任务，drain 时也照常回 200
             if same_job(json.loads(rows[0]["request"]), request):
+                if request["source"].get("duration_s"):
+                    # 第一次交的没带片长（旧版插件），这次带了：补记下来，估空间更准
+                    self.store.x("INSERT OR IGNORE INTO job_hints (job_id, duration_s) VALUES (?,?)",
+                                 (request["id"], float(request["source"]["duration_s"])))
                 return 200, self._job_out(rows[0])
             raise tow_api.ApiError(409, "id_conflict", "id 已被另一份请求占用")
         if self.store.q("SELECT 1 FROM fenced WHERE id=?", (request["id"],)):
@@ -614,9 +622,16 @@ class Scheduler:
         if known and all(tow_api.target_unsupported_reason(request["target"], c) for c in known):
             raise tow_api.ApiError(422, "unsupported_target", tow_api.target_unsupported_reason(request["target"], known[0]))
         now = tow_api.utc_now()
+        # jobs.request 里不存提示字段（片长另存 job_hints）：带库回退到不认识 duration_s 的旧版时，
+        # 插件去掉片长用同一个 id 重交，旧版拿库里这份逐字比较也是同一份请求（回 200 找回原任务，不回 409）
         try:
-            self.store.x("INSERT INTO jobs (id, request, state, created_at, updated_at, progress) VALUES (?,?,?,?,?,?)",
-                         (request["id"], json.dumps(request, ensure_ascii=False), "queued", now, now, _j(tow_api.empty_progress())))
+            with self.store.transaction():
+                self.store.x("INSERT INTO jobs (id, request, state, created_at, updated_at, progress) VALUES (?,?,?,?,?,?)",
+                             (request["id"], json.dumps(without_hints(request), ensure_ascii=False), "queued", now, now,
+                              _j(tow_api.empty_progress())))
+                if request["source"].get("duration_s"):
+                    self.store.x("INSERT OR REPLACE INTO job_hints (job_id, duration_s) VALUES (?,?)",
+                                 (request["id"], float(request["source"]["duration_s"])))
         except sqlite3.IntegrityError:
             return self._submit_locked(request)
         self.kick.set()
@@ -629,11 +644,18 @@ class Scheduler:
     def _job_out(self, r):
         """接口里的任务：挂起的任务 state 仍是 queued（v1 的枚举不变），另带 hold 字段。"""
         job = row_to_job(r)
+        self._apply_hints(r["id"], job["request"])          # 原样回显请求：片长另存，这里补回去
         if r["state"] == "queued":
             h = self.store.q("SELECT reason, since, stops FROM holds WHERE job_id=?", (r["id"],))
             if h:
                 job["hold"] = {"reason": h[0]["reason"], "since": h[0]["since"], "stops": int(h[0]["stops"])}
         return job
+
+    def _apply_hints(self, job_id, req):
+        h = self.store.q("SELECT duration_s FROM job_hints WHERE job_id=?", (job_id,))
+        if h and h[0]["duration_s"]:
+            req["source"]["duration_s"] = h[0]["duration_s"]
+        return req
 
     def cancel_job(self, job_id):
         with self.store.lock:
@@ -1157,7 +1179,7 @@ class Scheduler:
         for r in queued:
             if not idle:
                 return
-            req = json.loads(r["request"])
+            req = self._apply_hints(r["id"], json.loads(r["request"]))
             if not self._space_ok(r, req, now):
                 continue
             excluded = json.loads(r["excluded"] or "[]")
@@ -1333,6 +1355,7 @@ class Scheduler:
         self.store.x("DELETE FROM thermal_stops WHERE job_id NOT IN (SELECT id FROM jobs)")
         self.store.x("DELETE FROM power_aborts WHERE job_id NOT IN (SELECT id FROM jobs)")
         self.store.x("DELETE FROM holds WHERE job_id NOT IN (SELECT id FROM jobs WHERE state='queued')")
+        self.store.x("DELETE FROM job_hints WHERE job_id NOT IN (SELECT id FROM jobs)")
         self._space_logged = {k: v for k, v in self._space_logged.items() if now - v < 86400}
 
 
