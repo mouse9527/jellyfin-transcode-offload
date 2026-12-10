@@ -54,7 +54,7 @@ def allowed_name(name, basename):
     if not name.startswith(prefix) or "." not in name[len(prefix):]:
         return False
     middle, _, ext = name[len(prefix):].rpartition(".")
-    return ext.lower() in SIDECAR_EXTS and bool(middle) and ".." not in middle
+    return ext.lower() in SIDECAR_EXTS and bool(middle) and all(middle.split("."))   # 每一段都非空：不许 a..srt、.chi..srt
 
 
 def parse_range(header, size):
