@@ -1,0 +1,143 @@
+# Jellyfin 插件：Transcode Offload（Jellyfin 12.4）
+
+按规则找出电视 / Chrome 不能直接播放的片子，交给转码服务（[接口 v1](../api/README.md)）离线转码，
+成品用 Jellyfin 自带的 ffprobe 独立校验后，**在 Jellyfin 进程内**挂成原片同一条目的版本，默认播放成品。
+
+插件只依赖接口 v1（多态）：我们的实现是 k8s 调度服务 + 小米 14（`python/tow_scheduler.py`、`python/tow_worker.py`），
+换成别的实现插件不用改。
+
+## 流程
+
+```
+扫描（计划任务，每 6 小时 + 每次扫库后）
+  └─ 每个电影 / 剧集：规则判定（和 M-721 rules.json 同一套）
+       ├─ 没流信息 / 光盘镜像 / 杜比视界 P5 / HLG → 标出来给人看，不转
+       ├─ 不是「必须转」档（默认只转 must）→ 跳过
+       ├─ 同条目已有能直接播的版本或我们的成品 → 跳过
+       ├─ 同名成品已在磁盘上 → 直接进入校验
+       └─ 定规格（2160p HEVC HDR10 等）→ POST /v1/jobs（新片优先级高）
+跟踪（后台每分钟）
+  Submitted ──GET──▶ 服务端成功 ──▶ Verifying（Jellyfin ffprobe 校验 codec/profile/level/分辨率/HDR10/音轨/时长）
+      │                                   └─ 通过 ──▶ AwaitingLink ──▶ 成品进库后挂版本 ──▶ Done
+      └─ 失败：可重试且没到次数 ──▶ RetryWait（1 小时后用新 id 再交）；否则 Failed
+对账（每天 04:00）：Done 的条目版本链接丢了就重新挂
+```
+
+- 所有操作串行（一把锁），版本链接同一时间只做一个（参照 Pre-Transcode 的 `AlternateVersionMerger`）。
+- Jellyfin 已按文件名自己把成品归进原片条目（`<文件夹名> - <标签>.mp4` 命名）时，**不再加链接**（按文件名归的组每次扫库都会重建，
+  插件改它的主版本也留不住），但要**确认默认播放的是成品**：12.4 按文件名归组时，文件名和文件夹名完全相同的文件当主版本
+  （`VideoListResolver`），否则带分辨率字样（`[0-9]{3,}[ip]`）的文件按分辨率从高到低排在前面，再按文件名排。
+  12.4 没有给插件改这个顺序的接口（`IMediaSourceProvider` 只能追加动态源；默认播放 = 主版本自己的文件）。
+  默认播的不是成品时（原片文件名和文件夹名完全相同而当主版本；或不同名，但原片名分辨率比成品高、同分辨率时文件名排在成品前面），
+  按 Owner 2026-12-10 的决定（同名、不同名两类都）**接受默认播原片**：条目算完成（台账 `LinkMode = jellyfin`），留标记
+  `default_is_source`，列进插件页「需要人工看的片子」，看的时候由用户在版本里手动选成品；不改原片文件名、不改成品命名，插件也不写 NAS。
+  每天的对账复查默认播放：变成成品了就清掉标记，又不是成品了就补上标记，状态都保持完成。
+- 成品没有被 Jellyfin 归组时，用和 12.4 `/Videos/MergeVersions` 一样的数据库链接把成品设为主版本
+  （`GetMediaSources` 把条目自己的文件排第一，所以主版本 = 默认播放）；原片的 TMDB 等 id 复制给成品，并排一次元数据刷新。
+- NFS 上没有文件变化通知：成品转好 10 分钟后还没进库，最多每 `ScanCooldownMinutes` 分钟触发一次媒体库扫描。
+- 台账存在插件数据目录的 `ledger.json`（重启不丢）。插件自己做的每条链接都先在台账里记**链接日志**（两边原来的版本链接、
+  做到哪一步），每做完一步落一次盘；写入顺序是「主版本先列出备用版本 → 转移备用版本原来的链接 → 备用版本指向主版本 → 改播放列表 / 合集引用」，
+  任何一步中断都不会把条目藏掉。中断的链接下一轮先按日志撤回原样再重做。
+- 播放列表 / 合集里对被藏版本的引用：**先记日志再改**。逐个父条目把改前、改后的完整子项序列（`Before` / `After`）、引用位置和改法
+  （父条目里原来没有主版本 → 改指向主版本；已经有 → 删掉重复的那条，和 Jellyfin 自己合并版本一样）记进日志落盘，再改，改完再记一次。
+  12.4 的播放列表 / 合集条目没有单条 id（表主键是父条目 + 位置），只看 id 序列分不出「用户删掉插件写的那条、又手动加回同一个成品」，
+  所以插件保存父条目后还记下它的修订时间（`AfterSavedUtc` = 保存后的 `DateLastSaved`；用户每次增删都会保存父条目、刷新这个时间）。
+  撤销时**只还原日志里记下的父条目**，而且只在现状和 `After` 逐项一致、**且修订时间没变**（没人再保存过这个列表）时把记下的位置改回 / 补回；
+  现状已经是 `Before` 就不写；其他情况（链接后用户在这个列表里删过、加过、换过顺序，或删了又加回同一个成品，或保存后没来得及记下修订时间）
+  就**保留现状、不猜**，核对报 `needs_manual_check`，
+  按 B 里的办法人工处理。成品上别的引用一律不动。
+
+## 安装（临时 Jellyfin 实例先验证，见 Owner 决定）
+
+1. GitHub Actions `plugin` 工作流的产物 `transcode-offload-<版本>.zip`，解压到 Jellyfin 的
+   `/config/plugins/`（得到 `/config/plugins/TranscodeOffload/{Jellyfin.Plugin.TranscodeOffload.dll,meta.json}`），重启 Jellyfin。
+2. 令牌**不放插件配置**（配置文件在共享存储上）：k8s 里把 Secret `transcode-offload-tokens` 的 `caller-token`
+   挂到 `/run/secrets/transcode-offload/caller-token`，或注入环境变量 `TRANSCODE_OFFLOAD_TOKEN`。
+3. 控制台 → 插件 → Transcode Offload：填转码服务地址，点「测试转码服务连接」，确认后再勾「启用」。
+   **默认是关的**：装上不会提交任何任务。
+4. 左侧菜单「离线转码」看队列：进行中（进度、速度、剩余时间、哪台手机，传回进度，温控降速 / 暂停和累计暂停时间）、失败 / 取消（可重试）、
+   需要人工看的片子、已完成；顶部一行是转码服务和每台手机的状态（电池 / CPU 温度、电量、是否充电、温控档位）。
+
+插件只提交 `source.path` / `output.directory`（调用方路径），不关心手机怎么读写：手机挂不了 NAS 时由调度服务提供 HTTP 源、
+接收传回的成品并写进原片目录（接口 v1 的存储方式，见 `api/README.md`），插件看到的成品路径不变。
+
+## 停用 / 卸载与恢复
+
+插件会改 Jellyfin 数据库（成品当主版本：原片挂到成品下、播放列表 / 合集里对原片的引用改到成品、原片的 TMDB 等 id 复制给成品）。
+停用或卸载插件**不会**自动撤回这些改动，按下面做。成品文件一律不删（删不删由 Owner 定，路径在台账 `OutputPath`）。
+
+先分清台账里每条的状态（页面「版本链接」一节点「核对链接」，或 `GET /TranscodeOffload/Links`，要管理员令牌）：
+
+| 核对状态 | 含义 |
+|---|---|
+| `linked` | 链接做完，现状和日志一致 |
+| `interrupted` | 链接做了一半（日志里的 `Step`：`started` / `primary_saved` / `moved` / `alternate_saved` / `refs_planned` / `rerouted`） |
+| `restored` | 已撤回原样 |
+| `mismatch` / `missing` | 现状和日志对不上 / 条目不在了（附具体问题；也核对日志里记下的每个播放列表 / 合集的引用） |
+| `needs_manual_check` | 日志里记下的播放列表 / 合集在链接后被人改动过（或不在了），插件确认不了哪条引用是它改的，没有自动还原 |
+| `jellyfin_grouping` | Jellyfin 按文件名归的组，插件没改数据库，不用撤 |
+
+### A. 插件还在（推荐：停用、卸载之前做）
+
+1. **留底**：`GET /TranscodeOffload/Links` 的输出存一份（每条的主版本 / 备用版本 id 和路径，卸载后手工恢复要用）。
+2. 页面点「撤销全部链接并关闭插件」（`POST /TranscodeOffload/Links/UnlinkAll`）：先关插件总开关（不再提交、不再链接），
+   再对每条 `linked` 和 `interrupted` 按日志撤回：两边的 `PrimaryVersionId`、版本列表恢复到链接前；日志 `Refs` 里记下的播放列表 / 合集
+   （本次链接改过或准备改的）逐个还原：现状和日志 `After` 一致且修订时间没变才把记下的位置改回原片 / 在原位置补回原片，被人动过的保留现状、
+   报 `needs_manual_check`；没记的父条目、成品上别的引用不动。
+   台账里这些条目记为已取消（`unlinked`）。
+3. **复验**：返回结果（或再点「核对链接」）每条都是 `restored`（`jellyfin_grouping` 除外）。有 `mismatch` / `interrupted` 就再点一次
+   （撤销是幂等的，每步都直接写回原来的值）；还不行按 B 手工处理那几条。`needs_manual_check` 再点也不会变：对照留底里该父条目的
+   `Before`（改前的子项序列）在 Jellyfin 里手工把原片加回 / 换回，只改插件改过的那几条。
+4. 控制台 → 插件：停用或卸载 Transcode Offload，重启 Jellyfin。
+5. **卸载后复验**：库里原片、成品各自单独出现；`GET /Items?ids=<原片 id>,<成品 id>&fields=MediaSourceCount` 两条的
+   `MediaSourceCount` 都是 1（或没有这个字段）；A.1 留底里 `Refs` 列出的播放列表 / 合集里是原片。
+
+### B. 插件已经不在了（没来得及做 A），或 A 里个别条目撤不回
+
+用 Jellyfin 自带的「分开版本」：打开**主版本**条目（成品当主版本时库里显示的就是成品）→「…」→「分开版本」，
+等价于 `DELETE /Videos/<主版本 id>/AlternateSources`（主版本 id 取自 A.1 的留底或 `ledger.json` 里的 `Link.PrimaryId`）。
+它把主版本列出的所有链接版本恢复成独立条目、清空主版本的版本列表。
+
+- 对**做完的链接**和**做了一半的链接**都适用：写入顺序保证从 `primary_saved` 起主版本已经列出了备用版本，「分开版本」能找到它；
+  `started` 时还没改任何东西，不用处理。
+- 分开后**手工补两件事**：① 播放列表 / 合集里被改过的引用不会自动改回 —— 只处理日志 `Refs` 里列出的父条目（`ParentName` /
+  `ParentId`）：`Kind = moved` 的把成品换回原片，`Kind = dropped` 的把原片加回（原位置见 `Indexes`）；`Refs` 为空就没有这件事，
+  别的播放列表不要动；② 备用版本原来自己带着的链接（日志 `AlternatePrevLinks`，一般为空）会变成独立条目，需要时在 Jellyfin 里重新「合并版本」。
+- 复验同 A.5。
+
+### C. 中途失败但插件照常运行
+
+不用人工处理：后台跟踪发现日志是 `interrupted` 就先按日志撤回原样、再重新判断和链接（台账备注「上次版本链接中断…已撤回原样后重做」），
+核对结果回到 `linked`。
+
+## 配置
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `Enabled` | `false` | 总开关 |
+| `ServiceUrl` | `http://transcode-offload.media.svc:8080` | 转码服务地址（`.svc` 在 Jellyfin 的 NO_PROXY 里） |
+| `TokenEnvVar` / `TokenFile` | `TRANSCODE_OFFLOAD_TOKEN` / `/run/secrets/transcode-offload/caller-token` | 令牌来源，先环境变量后文件 |
+| `PreferOutputAsDefault` | `true` | 挂版本时成品当主版本 |
+| `MaxSubmitPerRun` | 20 | 每次扫描最多新提交几部 |
+| `MaxAttempts` | 2 | 插件层面最多提交几次（调度服务自己还会换手机重试） |
+| `ScanCooldownMinutes` | 60 | 等索引时触发扫库的最短间隔，0 = 不触发 |
+| `RulesJson` | 空 | 判定口径 / 成品规格，只写要改的字段，见 `Core/RuleSet.cs` |
+
+## 开发
+
+本机不编译不跑测试（Owner 2026-11-19），全部在 GitHub Actions：
+
+- `Jellyfin.Plugin.TranscodeOffload.Tests`：规则判定、规格和文件名、台账状态机、成品校验、版本链接决策（含默认播放）、
+  链接日志核对（`LinkAuditTests`）、台账持久化（含链接日志）、HTTP 客户端。
+- `FakeBackendContractTests`：CI 先起 `python/fake_backend.py`（按 `api/openapi.json` 校验请求），
+  插件的 HTTP 客户端和状态机对它跑一遍提交 / 幂等 / 冲突 / 422 / 401 / 取消 / 跑完。
+
+## 已知限制
+
+- 成品当主版本后，原片条目上的观看记录 / 进度不迁移到成品条目（库里约 20 条观看记录）。
+- 条目在 Jellyfin 里已经属于别的版本组时不自动链接，标为 `link_conflict` 给人看。
+- Jellyfin 按文件名归组时插件改不了默认播放（12.4 没有接口，改数据库下次扫库会被冲掉）。默认播的不是成品的（原片与文件夹同名，
+  或不同名但排序在成品前面）标 `default_is_source`，用户手动选成品版本（Owner 2026-12-10 决定接受，不改原片文件名、不改成品命名）。
+- 以上默认播放的判断依据是 12.4 源码（`BaseItem.GetMediaSources` 把条目自己排第一、`VideoListResolver` 的主版本选择），
+  在临时 Jellyfin 实例上实测之前算**未验证**。
+- 文本字幕由转码服务写成外挂字幕；图形字幕（PGS 等）手机端不做 OCR，记在任务备注里。

@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>离线转码队列</title>
+</head>
+<body>
+<div id="TranscodeOffloadQueuePage" data-role="page" class="page type-interior pluginConfigurationPage"
+     data-require="emby-button">
+    <div data-role="content">
+        <div class="content-primary">
+            <div class="verticalSection">
+                <div class="sectionTitleContainer flex align-items-center">
+                    <h2 class="sectionTitle">离线转码队列</h2>
+                    <a is="emby-linkbutton" class="raised button-alt" href="#" id="lnkSettings" style="margin-left:1.5em;"><span>&laquo; 设置</span></a>
+                </div>
+                <p class="fieldDescription" id="summary">读取中…</p>
+                <p class="fieldDescription" id="service"></p>
+                <div class="flex align-items-center" style="gap:0.6em;flex-wrap:wrap;margin:0.5em 0;">
+                    <button is="emby-button" type="button" id="btnSweep" class="raised"><span>现在扫描</span></button>
+                    <button is="emby-button" type="button" id="btnRefresh" class="raised button-alt"><span>刷新</span></button>
+                </div>
+            </div>
+            <div class="verticalSection"><h3 class="sectionTitle">进行中</h3><div id="active"></div></div>
+            <div class="verticalSection"><h3 class="sectionTitle">失败 / 取消</h3><div id="failed"></div></div>
+            <div class="verticalSection"><h3 class="sectionTitle">需要人工看的片子</h3><div id="flags"></div></div>
+            <div class="verticalSection"><h3 class="sectionTitle">已完成</h3><div id="done"></div></div>
+            <div class="verticalSection">
+                <h3 class="sectionTitle">版本链接（停用 / 卸载插件前用）</h3>
+                <p class="fieldDescription">插件改过 Jellyfin 数据库里的版本链接（成品当主版本）。停用或卸载前先「撤销全部链接」，再「核对」确认每条都是 restored。步骤见插件 README「停用 / 卸载与恢复」。</p>
+                <div class="flex align-items-center" style="gap:0.6em;flex-wrap:wrap;margin:0.5em 0;">
+                    <button is="emby-button" type="button" id="btnAudit" class="raised button-alt"><span>核对链接</span></button>
+                    <button is="emby-button" type="button" id="btnUnlinkAll" class="raised button-alt"><span>撤销全部链接并关闭插件</span></button>
+                </div>
+                <div id="links"></div>
+            </div>
+        </div>
+    </div>
+    <script type="text/javascript">
+    (function () {
+        var page = document.querySelector('#TranscodeOffloadQueuePage');
+        var timer = null;
+        var STATE = { Submitted: '已提交', Verifying: '校验中', AwaitingLink: '等挂版本', RetryWait: '等重试', Done: '完成', Failed: '失败', Cancelled: '已取消' };
+        var REMOTE = { queued: '排队', running: '转码中', verifying: '服务端校验' };
+
+        function api(method, path) {
+            return ApiClient.ajax({ type: method, url: ApiClient.getUrl('TranscodeOffload/' + path), dataType: method === 'GET' ? 'json' : undefined });
+        }
+
+        function esc(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; });
+        }
+
+        function when(t) {
+            if (!t) { return ''; }
+            var d = new Date(t);
+            return isNaN(d) ? '' : d.toLocaleString();
+        }
+
+        function row(e, buttons) {
+            var detail = STATE[e.State] || e.State;
+            if (e.State === 'Submitted' && e.RemoteState) {
+                detail += ' · ' + (REMOTE[e.RemoteState] || e.RemoteState);
+                if (e.Percent != null) { detail += ' ' + e.Percent.toFixed(1) + '%'; }
+                if (e.Speed != null) { detail += ' ' + e.Speed.toFixed(2) + '×'; }
+                if (e.EtaSeconds != null) { detail += ' 剩 ' + Math.round(e.EtaSeconds / 60) + ' 分'; }
+                if (e.Phase === 'uploading') { detail += ' · 传回中' + (e.UploadPercent != null ? ' ' + e.UploadPercent.toFixed(1) + '%' : ''); }
+                if (e.Throttle === 'reduced') { detail += ' · 温控降速'; }
+                if (e.Throttle === 'paused') { detail += ' · 温控暂停'; }
+                if (e.PausedSeconds) { detail += '（累计暂停 ' + Math.round(e.PausedSeconds / 60) + ' 分）'; }
+                if (e.AssignedTo) { detail += ' · ' + e.AssignedTo; }
+            }
+            if (e.State === 'RetryWait' && e.NextActionUtc) { detail += ' · ' + when(e.NextActionUtc) + ' 重试'; }
+            if (e.ErrorCode) { detail += ' · ' + e.ErrorCode + '：' + e.ErrorMessage; }
+            if (e.LinkMode) { detail += ' · 挂版本方式 ' + e.LinkMode; }
+            var html = '<div class="listItem" style="display:block;padding:0.5em 0;border-bottom:1px solid rgba(128,128,128,.2);">'
+                + '<div><b>' + esc(e.Name) + '</b> → ' + esc(e.Label) + ' <span style="opacity:.6">（第 ' + e.Attempt + ' 次，' + esc(e.JobId) + '）</span></div>'
+                + '<div class="fieldDescription">' + esc(detail) + '</div>'
+                + '<div class="fieldDescription" style="opacity:.6">' + esc(e.SourcePath) + ' · 命中 ' + esc((e.Hits || []).join(', ')) + ' · 更新 ' + esc(when(e.UpdatedUtc)) + '</div>';
+            (e.Notes || []).forEach(function (n) { html += '<div class="fieldDescription" style="opacity:.6">' + esc(n) + '</div>'; });
+            buttons.forEach(function (b) {
+                html += '<button is="emby-button" type="button" class="raised button-alt" data-act="' + b[0] + '" data-key="' + esc(e.Key) + '"><span>' + b[1] + '</span></button>';
+            });
+            return html + '</div>';
+        }
+
+        function render(data) {
+            var entries = (data.Entries || []).slice().sort(function (a, b) { return (b.UpdatedUtc || '').localeCompare(a.UpdatedUtc || ''); });
+            var active = entries.filter(function (e) { return ['Submitted', 'Verifying', 'AwaitingLink', 'RetryWait'].indexOf(e.State) >= 0; });
+            var failed = entries.filter(function (e) { return e.State === 'Failed' || e.State === 'Cancelled'; });
+            var done = entries.filter(function (e) { return e.State === 'Done'; });
+            page.querySelector('#summary').textContent = '进行中 ' + active.length + '，失败/取消 ' + failed.length + '，完成 ' + done.length + '，待人工 ' + (data.Flags || []).length;
+            page.querySelector('#active').innerHTML = active.map(function (e) { return row(e, [['Cancel', '取消']]); }).join('') || '<p class="fieldDescription">没有</p>';
+            page.querySelector('#failed').innerHTML = failed.map(function (e) { return row(e, [['Retry', '重试']]); }).join('') || '<p class="fieldDescription">没有</p>';
+            page.querySelector('#done').innerHTML = done.slice(0, 100).map(function (e) { return row(e, []); }).join('') || '<p class="fieldDescription">没有</p>';
+            page.querySelector('#flags').innerHTML = (data.Flags || []).map(function (f) {
+                return '<div class="fieldDescription">' + esc(f.Path) + ' · ' + esc(f.Reason) + (f.Hits && f.Hits.length ? '（' + esc(f.Hits.join(', ')) + '）' : '') + '</div>';
+            }).join('') || '<p class="fieldDescription">没有</p>';
+        }
+
+        function refresh() {
+            api('GET', 'Jobs').then(render, function (e) {
+                page.querySelector('#summary').textContent = '读不到队列' + (e && e.status ? '（HTTP ' + e.status + '）' : '');
+            });
+            api('GET', 'Service').then(function (c) {
+                var w = (c.workers || []).map(function (x) {
+                    var s = x.name + (x.accepting ? '' : '（' + (x.health_reasons || []).join('、') + '）');
+                    var d = x.device;
+                    if (d) {
+                        var parts = [];
+                        if (d.battery_temp_c != null) { parts.push('电池 ' + d.battery_temp_c.toFixed(1) + '℃'); }
+                        if (d.cpu_temp_c != null) { parts.push('CPU ' + d.cpu_temp_c.toFixed(0) + '℃'); }
+                        if (d.battery_level != null) { parts.push('电量 ' + d.battery_level + '%' + (d.charging ? ' 充电中' : (d.charging === false ? ' 未充电' : ''))); }
+                        if (d.throttle && d.throttle !== 'none') { parts.push(d.throttle === 'paused' ? '温控暂停' : '温控降速'); }
+                        if (parts.length) { s += ' [' + parts.join('，') + ']'; }
+                    }
+                    return s;
+                });
+                page.querySelector('#service').textContent = '转码服务：' + (c.healthy ? '健康' : '不健康') + '，在转 ' + c.running + '，排队 ' + c.queued + (w.length ? '；' + w.join('，') : '');
+            }, function () {
+                page.querySelector('#service').textContent = '转码服务：连不上';
+            });
+        }
+
+        page.addEventListener('click', function (ev) {
+            var b = ev.target.closest('button[data-act]');
+            if (!b) { return; }
+            var act = b.getAttribute('data-act');
+            var key = b.getAttribute('data-key');
+            if (act === 'Cancel' && !window.confirm('取消这个转码任务？')) { return; }
+            api('POST', 'Jobs/' + encodeURIComponent(key) + '/' + act).then(refresh, function (e) {
+                Dashboard.alert('操作失败' + (e && e.status ? '（HTTP ' + e.status + '）' : '') + '，稍后再试。');
+            });
+        });
+
+        page.querySelector('#btnSweep').addEventListener('click', function () {
+            api('POST', 'Sweep').then(function () { Dashboard.alert('已开始扫描（插件总开关关着时不会提交）。'); setTimeout(refresh, 3000); });
+        });
+        page.querySelector('#btnRefresh').addEventListener('click', refresh);
+
+        function renderLinks(rows) {
+            page.querySelector('#links').innerHTML = (rows || []).map(function (r) {
+                return '<div class="fieldDescription">' + esc(r.Status) + ' · ' + esc(r.Name) + ' · ' + esc(r.Mode) + (r.Step ? '（' + esc(r.Step) + '）' : '')
+                    + (r.PrimaryPath ? ' · 主 ' + esc(r.PrimaryPath) + ' / 备 ' + esc(r.AlternatePath) : '')
+                    + ((r.Problems || []).length ? ' · ' + esc(r.Problems.join('；')) : '') + '</div>';
+            }).join('') || '<p class="fieldDescription">插件没有做过版本链接</p>';
+        }
+
+        page.querySelector('#btnAudit').addEventListener('click', function () {
+            ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('TranscodeOffload/Links'), dataType: 'json' }).then(renderLinks);
+        });
+        page.querySelector('#btnUnlinkAll').addEventListener('click', function () {
+            if (!window.confirm('关闭插件，并把插件做过的全部版本链接撤回原样？成品文件不会删除。')) { return; }
+            ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl('TranscodeOffload/Links/UnlinkAll'), dataType: 'json' }).then(function (rows) { renderLinks(rows); refresh(); },
+                function (e) { Dashboard.alert('撤销失败' + (e && e.status ? '（HTTP ' + e.status + '）' : '') + '，看 Jellyfin 日志后重试（撤销可以重复执行）。'); });
+        });
+        page.querySelector('#lnkSettings').addEventListener('click', function (e) { e.preventDefault(); Dashboard.navigate('configurationpage?name=Transcode%20Offload'); });
+
+        page.addEventListener('pageshow', function () { refresh(); timer = setInterval(refresh, 10000); });
+        page.addEventListener('pagehide', function () { if (timer) { clearInterval(timer); timer = null; } });
+    })();
+    </script>
+</div>
+</body>
+</html>
