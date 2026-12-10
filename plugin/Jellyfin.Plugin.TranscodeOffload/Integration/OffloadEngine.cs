@@ -346,6 +346,10 @@ public sealed class OffloadEngine : IDisposable
                             {
                                 Ledger.SetFlag(e.SourcePath, "default_is_source", e.Hits, now);
                             }
+                            else if (d == LinkDecision.GroupedDefaultNotOutput)
+                            {
+                                Ledger.SetFlag(e.SourcePath, "default_not_output", e.Hits, now);
+                            }
                             else if (e.State == EntryState.Done)
                             {
                                 Ledger.ClearFlag(e.SourcePath);

@@ -181,6 +181,7 @@ public class JobStateMachineTests
     [InlineData(LinkDecision.SourceMissing, EntryState.Failed, null)]
     [InlineData(LinkDecision.Conflict, EntryState.Failed, null)]
     [InlineData(LinkDecision.GroupedSourceDefault, EntryState.AwaitingLink, null)]
+    [InlineData(LinkDecision.GroupedDefaultNotOutput, EntryState.AwaitingLink, null)]
     public void LinkOutcomes(LinkDecision d, EntryState state, string? mode)
     {
         var e = Build.Entry();
@@ -188,6 +189,16 @@ public class JobStateMachineTests
         JobStateMachine.ApplyLink(e, d, Now);
         Assert.Equal(state, e.State);
         Assert.Equal(mode, e.LinkMode);
+    }
+
+    [Fact]
+    public void DefaultNotOutputIsNotTheApprovedException()
+    {
+        var e = Build.Entry();
+        e.State = EntryState.AwaitingLink;
+        JobStateMachine.ApplyLink(e, LinkDecision.GroupedDefaultNotOutput, Now);
+        Assert.Equal((EntryState.AwaitingLink, "default_not_output"), (e.State, e.ErrorCode));
+        Assert.DoesNotContain("改名成", e.ErrorMessage);
     }
 
     [Fact]

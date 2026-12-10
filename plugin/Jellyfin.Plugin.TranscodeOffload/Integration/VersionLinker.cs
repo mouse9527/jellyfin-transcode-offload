@@ -66,7 +66,23 @@ public sealed class VersionLinker
             OutputIsAlternateOfOther = outp?.PrimaryVersionId is Guid q && (src is null || !q.Equals(src.Id)),
             PreferOutputPrimary = preferOutputPrimary,
             DefaultIsOutput = head is not null && string.Equals(head.Path, outputPath, StringComparison.Ordinal),
+            DefaultIsSourceNamedAsFolder = head is not null && src is not null
+                && string.Equals(head.Path, src.Path, StringComparison.Ordinal)
+                && IsNamedAsFolder(src.Path),
         };
+    }
+
+    /// <summary>文件名（不含扩展名）和所在文件夹名完全相同（12.4 VideoListResolver 选主版本用的就是这个 Ordinal 比较）。</summary>
+    private static bool IsNamedAsFolder(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return false;
+        }
+
+        var folder = System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(path));
+        return !string.IsNullOrEmpty(folder)
+            && string.Equals(System.IO.Path.GetFileNameWithoutExtension(path), folder, StringComparison.Ordinal);
     }
 
     /// <summary>判断并（需要时）链接。entry.Link 记链接日志，save 把台账落盘（每一步之后调用）。</summary>
@@ -147,7 +163,7 @@ public sealed class VersionLinker
                     continue;
                 }
 
-                var (outcome, restored) = RefEdits.Restore(parent.LinkedChildren, ManualId, WithId, NewManual, c, j.AlternateId);
+                var (outcome, restored) = RefEdits.Restore(parent.LinkedChildren, ManualId, WithId, NewManual, c, j.AlternateId, parent.DateLastSaved);
                 c.NeedsManualCheck = outcome == RefRestore.NeedsManualCheck;
                 if (outcome == RefRestore.Restored && restored is not null)
                 {
@@ -272,6 +288,7 @@ public sealed class VersionLinker
 
             parent.LinkedChildren = RefEdits.Forward(snapshot, ManualId, WithId, c, alternate.Id, primary.Id).ToArray();
             await parent.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+            c.AfterSavedUtc = parent.DateLastSaved; // 保存时刷新的修订时间：撤销时用它确认没人再动过这个列表
             c.Applied = true;
             Mark(j, LinkJournal.RefsPlanned, save);
         }

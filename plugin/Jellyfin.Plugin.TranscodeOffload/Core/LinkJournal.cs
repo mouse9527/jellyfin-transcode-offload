@@ -85,8 +85,16 @@ public sealed class RefChange
     /// <summary>改之前父条目子项的 id 序列（非手动加入的子项记 null）。</summary>
     public List<Guid?> Before { get; set; } = new();
 
-    /// <summary>我们改完之后父条目子项的 id 序列。撤销时现状必须和它完全一致才动手——这样才能确认要改回的就是我们改的那几条。</summary>
+    /// <summary>我们改完之后父条目子项的 id 序列。</summary>
     public List<Guid?> After { get; set; } = new();
+
+    /// <summary>
+    /// 我们保存父条目后它的修订时间（DateLastSaved）。12.4 的播放列表 / 合集条目没有单条 id（表主键是父条目 + 位置），
+    /// 只看 id 序列分不出「用户删掉插件写的那条、又手动加回同一个成品」；但用户的每次增删都会经 UpdateToRepositoryAsync 保存父条目、
+    /// 刷新这个时间。所以撤销要求 id 序列等于 <see cref="After"/> 且修订时间没变——两者都满足才能确认那几条还是插件写的。
+    /// 保存后没来得及记下（中断）就为 null，此时不自动还原。
+    /// </summary>
+    public DateTime? AfterSavedUtc { get; set; }
 
     /// <summary>这一条已经改完并保存（只作记录；撤销按现状判断，不依赖它）。</summary>
     public bool Applied { get; set; }
@@ -153,11 +161,18 @@ public static class RefEdits
         return result;
     }
 
+    /// <summary>修订时间比较的容差（SQLite 存 7 位小数，回读应完全一致；留 1 毫秒防精度差，用户不可能在 1 毫秒内删了又加）。</summary>
+    public static readonly TimeSpan RevisionTolerance = TimeSpan.FromMilliseconds(1);
+
+    /// <summary>父条目从我们保存后没再被保存过（没人改过它）。</summary>
+    public static bool Unchanged(RefChange c, DateTime parentSavedUtc)
+        => c.AfterSavedUtc is DateTime saved && (parentSavedUtc - saved).Duration() < RevisionTolerance;
+
     /// <summary>
-    /// 还原这一条。现状 = 改之前 → 不用写；现状 = 我们改完的样子 → 把记下的位置改回 / 补回备用版本；
-    /// 其他情况（用户之后在这个列表里删过、加过、换过顺序）认不出哪条是我们改的 → 不写，报人工核对。
+    /// 还原这一条。现状 = 改之前 → 不用写；现状 = 我们改完的样子、且父条目之后没被保存过 → 把记下的位置改回 / 补回备用版本；
+    /// 其他情况（用户之后在这个列表里删过、加过、换过顺序，哪怕删了又加回同一个成品让序列看起来一样）认不出哪条是我们改的 → 不写，报人工核对。
     /// </summary>
-    public static (RefRestore Outcome, List<T>? Children) Restore<T>(IReadOnlyList<T> children, Func<T, Guid?> id, Func<T, Guid, T> withId, Func<Guid, T> make, RefChange c, Guid alternate)
+    public static (RefRestore Outcome, List<T>? Children) Restore<T>(IReadOnlyList<T> children, Func<T, Guid?> id, Func<T, Guid, T> withId, Func<Guid, T> make, RefChange c, Guid alternate, DateTime parentSavedUtc)
     {
         var now = children.Select(id).ToList();
         if (now.SequenceEqual(c.Before))
@@ -165,7 +180,7 @@ public static class RefEdits
             return (RefRestore.AlreadyRestored, null);
         }
 
-        if (!now.SequenceEqual(c.After))
+        if (!now.SequenceEqual(c.After) || !Unchanged(c, parentSavedUtc))
         {
             return (RefRestore.NeedsManualCheck, null);
         }
@@ -214,7 +229,7 @@ public static class RefEdits
                 return (null, false);
             }
 
-            if (children.SequenceEqual(c.After))
+            if (children.SequenceEqual(c.After) && !c.NeedsManualCheck)
             {
                 return (who + "里的引用还是改过的样子，没恢复", false);
             }

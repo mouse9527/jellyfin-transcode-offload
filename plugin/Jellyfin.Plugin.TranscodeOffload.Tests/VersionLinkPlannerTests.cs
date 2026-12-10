@@ -5,12 +5,13 @@ namespace Jellyfin.Plugin.TranscodeOffload.Tests;
 public class VersionLinkPlannerTests
 {
     private static LinkFacts F(bool src = true, bool outp = true, bool same = false, bool listed = false,
-                               bool srcAlt = false, bool outAlt = false, bool preferOutput = true, bool defaultOutput = false)
+                               bool srcAlt = false, bool outAlt = false, bool preferOutput = true, bool defaultOutput = false,
+                               bool sourceNamedAsFolder = false)
         => new()
         {
             SourceFound = src, OutputFound = outp, SameItem = same, OutputListedBySource = listed,
             SourceIsAlternateOfOther = srcAlt, OutputIsAlternateOfOther = outAlt, PreferOutputPrimary = preferOutput,
-            DefaultIsOutput = defaultOutput,
+            DefaultIsOutput = defaultOutput, DefaultIsSourceNamedAsFolder = sourceNamedAsFolder,
         };
 
     [Fact]
@@ -34,9 +35,12 @@ public class VersionLinkPlannerTests
     [Fact]
     public void FilenameGroupingWithSourceAsDefaultIsNotDone()
     {
-        // 原片文件名 = 文件夹名时 12.4 让原片当主版本，默认会播原片：不算完成
-        Assert.Equal(LinkDecision.GroupedSourceDefault, VersionLinkPlanner.Decide(F(outp: false, listed: true)));
-        Assert.Equal(LinkDecision.GroupedSourceDefault, VersionLinkPlanner.Decide(F(same: true)));
+        // 原片文件名 = 文件夹名时 12.4 让原片当主版本，默认会播原片：Owner 批准的例外，只标记
+        Assert.Equal(LinkDecision.GroupedSourceDefault, VersionLinkPlanner.Decide(F(outp: false, listed: true, sourceNamedAsFolder: true)));
+        Assert.Equal(LinkDecision.GroupedSourceDefault, VersionLinkPlanner.Decide(F(same: true, sourceNamedAsFolder: true)));
+        // 原片和文件夹不同名（比如原片名带 2160p 排在成品前面）：不在例外里
+        Assert.Equal(LinkDecision.GroupedDefaultNotOutput, VersionLinkPlanner.Decide(F(outp: false, listed: true)));
+        Assert.Equal(LinkDecision.GroupedDefaultNotOutput, VersionLinkPlanner.Decide(F(same: true)));
         // 配置成「原片当默认」时按原样接受
         Assert.Equal(LinkDecision.AlreadyGrouped, VersionLinkPlanner.Decide(F(listed: true, preferOutput: false)));
     }
