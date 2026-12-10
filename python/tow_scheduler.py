@@ -263,6 +263,18 @@ class Store:
         with self.lock:
             return self.db.execute(sql, args).rowcount
 
+    @contextlib.contextmanager
+    def transaction(self):
+        """几条写入要么都生效、要么都不生效。整段持有库锁（别的线程的读写等它结束），出异常就回滚。不支持嵌套。"""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            self.db.execute("COMMIT")
+
 
 def _j(v):
     return None if v is None else json.dumps(v, ensure_ascii=False)
@@ -671,36 +683,48 @@ class Scheduler:
     def _failed_remote(self, r, error, now):
         decision, attempts = failure_decision(error, int(r["attempts"]), int(self.cfg["max_attempts"]))
         ts = tow_api.utc_now()
-        thermal_n = None
-        if error.get("code") == "thermal" and error.get("retryable"):
-            # 过热不计 max_attempts（环境原因），但单独计次：同一任务过热停止到上限就不再自动重排，免得一直占住队首
+        thermal = error.get("code") == "thermal" and error.get("retryable")
+        if not thermal:
+            self._apply_failure(r, error, decision, attempts, ts, now, None)
+            return
+        # 过热不计 max_attempts（环境原因），但单独计次：同一任务过热停止到上限就不再自动重排，免得一直占住队首。
+        # 读计数、改任务状态、写计数在同一个事务里：要么都生效，要么都不生效（任务还是 running、下一轮照样能看到这次过热），
+        # 不会出现「任务已经重排、计数没写上」而漏记一次
+        with self.store.transaction():
             thermal_n = self._thermal_stops(r["id"]) + 1
             limit = int(self.cfg.get("max_thermal_stops") or 0)
             if limit and thermal_n >= limit:
                 err = dict(error, retryable=False,
                            message="%s（同一任务已因过热停止 %d 次，不再自动重排；手机散热改善后可重新提交）" % (error.get("message", ""), thermal_n))
-                if self._guarded_update(r, "state='failed', attempts=?, finished_at=?, updated_at=?, error=?", (attempts, ts, ts, _j(err))):
-                    self._record_thermal(r["id"], thermal_n, now)
-                tow_api.log("任务 %s 失败：%s" % (r["id"], err["message"]))
-                return
+                done = self._apply_failure(r, err, "fail_final", attempts, ts, now, thermal_n)
+            else:
+                done = self._apply_failure(r, error, decision, attempts, ts, now, thermal_n)
+            if done:
+                self._record_thermal(r["id"], thermal_n, now)
+
+    def _apply_failure(self, r, error, decision, attempts, ts, now, thermal_n):
+        """按 decision 把任务记成失败或重新排队，返回是否真的改了（任务还是读到的那次派发）。"""
+        if decision == "fail_final":
+            done = self._guarded_update(r, "state='failed', attempts=?, finished_at=?, updated_at=?, error=?", (attempts, ts, ts, _j(error)))
+            tow_api.log("任务 %s 失败：%s" % (r["id"], error.get("message")))
+            return done
         if decision == "fail":
             err = dict(error)
             if error.get("retryable"):
                 err["message"] = "%s（已重试 %d 次）" % (error.get("message", ""), attempts)
                 err["retryable"] = False
-            self._guarded_update(r, "state='failed', attempts=?, finished_at=?, updated_at=?, error=?", (attempts, ts, ts, _j(err)))
+            done = self._guarded_update(r, "state='failed', attempts=?, finished_at=?, updated_at=?, error=?", (attempts, ts, ts, _j(err)))
             tow_api.log("任务 %s 失败：%s" % (r["id"], err.get("message")))
-            return
+            return done
         excluded = json.loads(r["excluded"] or "[]")
         if r["assigned_to"] and r["assigned_to"] not in excluded:
             excluded.append(r["assigned_to"])
-        updated = self._guarded_update(r, "state='queued', attempts=?, assigned_to=NULL, worker_job_id=NULL, updated_at=?, error=?, "
-                                          "excluded=?, not_before=?, last_seen=NULL",
-                                       (attempts, ts, _j(error), json.dumps(excluded), now + float(self.cfg["retry_backoff_s"])))
-        if updated and thermal_n is not None:
-            self._record_thermal(r["id"], thermal_n, now)
+        done = self._guarded_update(r, "state='queued', attempts=?, assigned_to=NULL, worker_job_id=NULL, updated_at=?, error=?, "
+                                       "excluded=?, not_before=?, last_seen=NULL",
+                                    (attempts, ts, _j(error), json.dumps(excluded), now + float(self.cfg["retry_backoff_s"])))
         tow_api.log("任务 %s 在 %s 上失败（%s%s），重新排队" % (r["id"], r["assigned_to"], error.get("code"),
                                                          "，第 %d 次过热" % thermal_n if thermal_n else ""))
+        return done
 
     def _record_thermal(self, job_id, n, now):
         self.store.x("INSERT OR REPLACE INTO thermal_stops (job_id, n, last) VALUES (?,?,?)", (job_id, n, now))

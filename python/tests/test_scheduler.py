@@ -1,5 +1,7 @@
 """调度服务：路径映射、每台并发 1、换机重试、计次规则、离线降级、失联、持久化、暂停、优先级。"""
 
+import json
+import sqlite3
 import time
 import unittest
 
@@ -277,6 +279,60 @@ class ThermalLoop(unittest.TestCase):
         order = ["hot" if "Hot" in r["source"]["path"] else "cool" for r in fake.submits]
         self.assertEqual(order[:2], ["hot", "cool"], order)
         self.assertLessEqual(cool["finished_at"], hot["finished_at"])
+
+    def test_count_write_failure_rolls_back_and_counts_once(self):
+        # 改任务状态和写过热计数在同一个事务里（复审 PR #8）：计数写失败时任务状态一起回滚，
+        # 下一轮再看到这次过热时只计一次——漏计会多派一次（4 次），重复计会少派一次（2 次）
+        store = self.env.sched.store
+        orig = store.x
+        failed = []
+
+        def flaky(sql, args=()):
+            if not failed and sql.startswith("INSERT OR REPLACE INTO thermal_stops"):
+                failed.append(sql)
+                raise sqlite3.OperationalError("database is locked")
+            return orig(sql, args)
+
+        store.x = flaky
+        try:
+            self.env.client.submit(sf.request("hot-3", name="Hot (2023)"))
+            hot = self.env.wait("hot-3", lambda j: j["state"] in TERMINAL)
+        finally:
+            store.x = orig
+        self.assertTrue(failed, "要真的模拟到写计数失败")
+        self.assertEqual((hot["state"], hot["error"]["retryable"]), ("failed", False), hot)
+        self.assertIn("已因过热停止 3 次", hot["error"]["message"])
+        self.assertEqual(len(self.env.fakes["phone-a"].submits), 3, "这次过热没漏计、也没重复计")
+        self.assertEqual(self.env.sched._thermal_stops("hot-3"), 3)
+
+    def test_rollback_keeps_job_on_its_dispatch(self):
+        # 事务回滚后任务还是 running、还挂在原派发上（不是已经重排、计数却丢了）
+        sched = self.env.sched
+        sched.stop_event.set()
+        sched.kick.set()
+        time.sleep(0.2)
+        now = tow_scheduler.tow_api.utc_now()
+        sched.store.x("INSERT INTO jobs (id, request, state, created_at, updated_at, assigned_to, worker_job_id, dispatches) "
+                      "VALUES (?,?,?,?,?,?,?,?)", ("rb-1", json.dumps(sf.request("rb-1")), "running", now, now, "phone-a", "rb-1.d1", 1))
+        row = sched.store.q("SELECT * FROM jobs WHERE id='rb-1'")[0]
+        orig = sched._record_thermal
+
+        def boom(*_a):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        sched._record_thermal = boom
+        with self.assertRaises(sqlite3.OperationalError):
+            sched._failed_remote(row, {"code": "thermal", "message": "hot", "retryable": True}, time.time())
+        sched._record_thermal = orig
+        job = sched.store.q("SELECT state, worker_job_id FROM jobs WHERE id='rb-1'")[0]
+        self.assertEqual((job["state"], job["worker_job_id"]), ("running", "rb-1.d1"))
+        self.assertEqual(sched._thermal_stops("rb-1"), 0)
+        sched._failed_remote(row, {"code": "thermal", "message": "hot", "retryable": True}, time.time())
+        job = sched.store.q("SELECT state, worker_job_id FROM jobs WHERE id='rb-1'")[0]
+        self.assertEqual((job["state"], job["worker_job_id"]), ("queued", None))
+        self.assertEqual(sched._thermal_stops("rb-1"), 1)
+        sched._failed_remote(row, {"code": "thermal", "message": "hot", "retryable": True}, time.time())
+        self.assertEqual(sched._thermal_stops("rb-1"), 1, "同一次派发的过热再报一次不重复计")
 
     def test_limit_zero_means_unlimited(self):
         self.env.sched.cfg["max_thermal_stops"] = 0
