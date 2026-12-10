@@ -4,6 +4,8 @@ import errno
 import hashlib
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -25,6 +27,18 @@ def _raise(err):
     def f(*_a):
         raise OSError(err, os.strerror(err))
     return f
+
+
+class _NoOsLink:
+    """模拟 Android（Termux）构建的 Python：os 模块里没有 link。"""
+
+    def __enter__(self):
+        self.saved = os.__dict__.pop("link", None)
+        return self
+
+    def __exit__(self, *_exc):
+        if self.saved is not None:
+            os.link = self.saved
 
 
 class Place(unittest.TestCase):
@@ -57,10 +71,54 @@ class Place(unittest.TestCase):
                 tow_files._place_no_overwrite(self.tmp, self.final, link=_raise(err))
             self.assertFalse(os.path.exists(self.final))
 
+    def test_without_os_link_counts_as_no_hardlink(self):
+        # 没有 os.link：按「不支持硬链接」失败，不退回 rename、不覆盖；临时文件留给调用方删
+        with _NoOsLink():
+            self.assertFalse(hasattr(os, "link"))
+            with self.assertRaises(tow_files.NoExclusivePublish) as cm:
+                tow_files._place_no_overwrite(self.tmp, self.final)
+        self.assertEqual(cm.exception.errno, errno.ENOSYS)
+        self.assertFalse(os.path.exists(self.final))
+        self.assertTrue(os.path.exists(self.tmp))
+
+    def test_os_link_looked_up_at_call_time(self):
+        # 不是加载时绑定的：调用时换掉 os.link 会生效
+        calls = []
+        saved = os.link
+        os.link = lambda a, b: (calls.append((a, b)), saved(a, b))
+        try:
+            self.assertTrue(tow_files._place_no_overwrite(self.tmp, self.final))
+        finally:
+            os.link = saved
+        self.assertEqual(calls, [(self.tmp, self.final)])
+
     def test_other_errors_propagate(self):
         with self.assertRaises(OSError) as cm:
             tow_files._place_no_overwrite(self.tmp, self.final, link=_raise(errno.EIO))
         self.assertNotIsInstance(cm.exception, tow_files.NoExclusivePublish)
+
+
+class LoadWithoutOsLink(unittest.TestCase):
+    """worker、调度服务等模块在没有 os.link 的 Python 上要能加载（M-736 实测 Termux 的 Python 3.14 一加载就崩）。
+    在子进程里删掉 os.link 再 import，免得影响本进程已经加载的模块。"""
+
+    def test_all_modules_import_and_place_fails_cleanly(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = (
+            "import os, sys, tempfile\n"
+            "del os.link\n"
+            "sys.path.insert(0, %r)\n"
+            "import tow_api, tow_files, tow_worker, tow_scheduler, fake_backend\n"
+            "d = tempfile.mkdtemp()\n"
+            "tmp = os.path.join(d, 't'); open(tmp, 'w').close()\n"
+            "try:\n"
+            "    tow_files._place_no_overwrite(tmp, os.path.join(d, 'f'))\n"
+            "except tow_files.NoExclusivePublish:\n"
+            "    print('no-exclusive-publish')\n"
+        ) % here
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), "no-exclusive-publish")
 
 
 class AllowedNames(unittest.TestCase):
@@ -271,6 +329,15 @@ class Server(unittest.TestCase):
         with self.assertRaises(tow_files.TransferError):
             tow_files.upload(tow_files.join(self.base + "out/", self.basename + ".mp4"), self._local("x.mp4", 10))
         self.assertEqual(calls, [self.token])
+        self.assertEqual(os.listdir(self.out), [])
+        self.assertEqual(self.commits, [])
+
+    def test_upload_without_os_link_fails_instead_of_rename(self):
+        # 文件端口所在的 Python 没有 os.link：上传失败（不可重试），不退回 rename，不留文件
+        with _NoOsLink():
+            with self.assertRaises(tow_files.TransferError) as cm:
+                tow_files.upload(tow_files.join(self.base + "out/", self.basename + ".mp4"), self._local("x.mp4", 10))
+        self.assertEqual((cm.exception.code, cm.exception.retryable), ("upload_failed", False))
         self.assertEqual(os.listdir(self.out), [])
         self.assertEqual(self.commits, [])
 

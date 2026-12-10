@@ -353,13 +353,20 @@ def _unlink(p):
         pass
 
 
-_NO_LINK_ERRNOS = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
+# 用 getattr 取：个别平台的 errno 模块缺其中某些名字，模块加载时不能因此崩
+_NO_LINK_ERRNOS = {getattr(errno, n) for n in ("EPERM", "EXDEV", "EMLINK", "ENOTSUP", "EOPNOTSUPP", "ENOSYS") if hasattr(errno, n)}
 
 
-def _place_no_overwrite(tmp, final, link=os.link):
+def _place_no_overwrite(tmp, final, link=None):
     """原子排他地放到 final：只用硬链接，目标已存在时 link 原子地失败（返回 False，不覆盖）。
     存储不支持硬链接时抛 NoExclusivePublish，不退回 rename（rename 会覆盖两步之间别人放进来的同名文件）。
-    调用方负责在失败时删临时文件。"""
+    调用方负责在失败时删临时文件。
+    os.link 在调用时才取：Android（Termux）构建的 Python 没有 os.link，不能写成默认参数（模块一加载就 AttributeError）；
+    取不到就当作不支持硬链接。"""
+    if link is None:
+        link = getattr(os, "link", None)
+    if link is None:
+        raise NoExclusivePublish(errno.ENOSYS, "这个 Python 没有 os.link（例如 Android / Termux 构建），不支持硬链接")
     try:
         link(tmp, final)
     except FileExistsError:

@@ -2,6 +2,8 @@
 
 import copy
 import os
+import shutil
+import tempfile
 import unittest
 
 import tow_worker
@@ -214,6 +216,33 @@ TH = tow_worker.DEFAULT_CONFIG["throttle"]
 
 def R(b=None, c=None, st=None):
     return {"battery_temp_c": b, "cpu_temp_c": c, "thermal_status": st}
+
+
+class PlaceWithoutOsLink(unittest.TestCase):
+    """Android（Termux）构建的 Python 没有 os.link：写片库（shared）时任务失败、不覆盖；写本机暂存目录照常 rename。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="tow-nolink-")
+        self.tmp = os.path.join(self.dir, ".x.part")
+        self.final = os.path.join(self.dir, "x.mp4")
+        with open(self.tmp, "w") as f:
+            f.write("new")
+        self.saved = os.__dict__.pop("link", None)
+
+    def tearDown(self):
+        if self.saved is not None:
+            os.link = self.saved
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_shared_output_fails_without_overwrite(self):
+        with self.assertRaises(tow_worker.JobFailure) as cm:
+            tow_worker.Worker._place(None, self.tmp, self.final, True)
+        self.assertEqual((cm.exception.code, cm.exception.retryable), ("internal", False))
+        self.assertEqual(os.listdir(self.dir), [], "不留成品、也不留临时文件")
+
+    def test_local_staging_still_works(self):
+        self.assertTrue(tow_worker.Worker._place(None, self.tmp, self.final, False))
+        self.assertEqual(os.listdir(self.dir), ["x.mp4"])
 
 
 class Throttle(unittest.TestCase):
