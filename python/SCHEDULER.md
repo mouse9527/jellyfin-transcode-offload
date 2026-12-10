@@ -8,7 +8,7 @@
 | 并发 | 每台手机 1 个：只派给健康、`accepting`、本服务没有派过活、也没有待取消旧任务的 worker；总并发 = 启用的 worker 数 |
 | 健康检查 | 每 `health_s`（60s）`GET /v1/capabilities`；能力声明存库，手机离线时仍按上次的能力判断 422 |
 | 选机 | 能做这个目标的空闲 worker 里，优先没在这部片上失败过的；只剩失败过的也派（单台降级）；都离线就排队 |
-| 重试 | worker 报可重试失败就重新排队、换机；`ffmpeg_failed` / `verify_failed` 等计次数（`max_attempts`=3），`thermal`、`preempted`、`worker_lost`、`worker_restarted`、`busy`、`output_busy`、`no_space` 不计；不可重试的直接失败 |
+| 重试 | worker 报可重试失败就重新排队、换机；`ffmpeg_failed` / `verify_failed` / `stalled`（worker 看门狗判卡死）等计次数（`max_attempts`=3），`thermal`、`preempted`、`worker_lost`、`worker_restarted`、`busy`、`output_busy`、`no_space` 不计；不可重试的直接失败 |
 | 失联 | 跑着的任务 `lost_after_s`（15 分钟）查不到就重新排队，旧任务记进「待取消」，worker 回来后先 `DELETE` 掉、确认停下（终态或 404）再派新活。派发超时 / 断线 / 5xx（结果不明）同样记进「待取消」 |
 | 存储方式 | 按 worker 配置 `storage`：`path`（worker 自己挂 NAS，走下一行的路径映射）或 `http`（worker 不挂 NAS，见下面「http 存储方式」）。worker 能力里没有对应的 `storage.source` 就判不健康（`storage_mismatch:<方式>`）。调用方只能用 `source.path` / `output.directory`，传 `uri` / `upload` 回 422 |
 | 设备状态 | worker 能力里的 `device`（电池 / CPU 温度、电量、充电、温控档位）和 `ffmpeg_version` 原样转进 `capabilities.workers[]`，插件队列页显示 |

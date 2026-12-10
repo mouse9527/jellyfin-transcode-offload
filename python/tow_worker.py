@@ -11,9 +11,11 @@
 运行期保护（都在配置里，见 worker.example.json）：
 - 保活钩子：任务期间执行 keep_awake 的命令（M-707 实测：息屏后编码会停住）；具体用什么命令部署前另批，默认不执行；
 - CPU 限制：cpu.threads（ffmpeg 解码线程）、cpu.nice、cpu.affinity（taskset 绑核），都可配置；
-- 温控（以电池温度为主，同时看 CPU 温度和 Thermal Status）：超过 reduce 档降速（按占空比暂停 / 继续 ffmpeg），
-  超过 pause 档暂停，降到 resume 以下自动继续；暂停超过 max_pause_s 或到硬上限（CPU stop_c、Thermal Status ≥ status_stop）
-  就停止任务（thermal，可重试，调度服务重新排队）。设备状态（温度、电量、充电）在 capabilities.device 和进度里报；
+- 温控（以电池温度为主，同时看 CPU 温度和 Thermal Status）：**不暂停 ffmpeg**（M-736 实测 hevc_mediacodec 被 SIGSTOP / SIGCONT
+  十来次后卡死不恢复）。超过 reduce 档只上报 reduced、不接新任务；超过 pause 档持续 hot_confirm_s，或到硬上限
+  （CPU stop_c、Thermal Status ≥ status_stop）就停止任务（thermal，可重试，调度服务重新排队；手机凉下来之前不接任务）。
+  同一部片因过热被停过的，再派到这台手机时解码线程减半（retry_threads_halving）。设备状态在 capabilities.device 和进度里报；
+- 看门狗：ffmpeg 进度 watchdog.stall_s 秒不动就判卡死，停止任务（stalled，可重试）；
 - 和 mobile-mcp 互斥：mutex.check_cmd 有输出就不接任务；跑的过程中出现就停（preempted，可重试）；
 - 手动暂停：state_dir 下有 `paused` 文件就不接新任务。
 
@@ -87,13 +89,17 @@ DEFAULT_CONFIG = {
     # 没配 read_cmd 时读 sysfs_dir（temp 是 0.1°C、capacity、status）
     "battery": {"read_cmd": None, "sysfs_dir": "/sys/class/power_supply/battery", "required": True},
     # 温控档位（°C）。Owner 2026-12-10：温控以电池温度为准；电池长时间高于 45°C 会停充（M-707 实测 47.8°C 停充）
+    # *_pause_c / status_pause 沿用旧名字，现在的意思是「过热：持续 hot_confirm_s 就停止任务、交回重排」，不再暂停 ffmpeg。
+    # 旧配置里的 reduce_duty / duty_period_s / max_pause_s 不再使用（留着也不报错）。
     "throttle": {
         "battery_reduce_c": 40.0, "battery_pause_c": 43.0, "battery_resume_c": 38.5,
         "cpu_reduce_c": 75.0, "cpu_pause_c": 85.0, "cpu_resume_c": 70.0,
         "status_reduce": 1, "status_pause": 2, "status_stop": 4,
-        "reduce_duty": 0.5, "duty_period_s": 10.0,
-        "max_pause_s": 1800.0,
+        "hot_confirm_s": 30.0,
+        "retry_threads_halving": True, "min_threads": 1,
     },
+    # ffmpeg 进度（out_time）stall_s 秒不动就判卡死、停止任务（stalled，可重试）；0 = 不看
+    "watchdog": {"stall_s": 300.0},
     "cpu": {"threads": 0, "nice": 10, "affinity": None, "nice_cmd": ["nice", "-n"], "taskset_cmd": ["taskset", "-c"]},
     "storage": {
         "http": False,
@@ -256,12 +262,17 @@ def read_battery(bcfg):
     return res
 
 
-THROTTLE_LEVELS = ("none", "reduced", "paused")
+THROTTLE_LEVELS = ("none", "reduced")
 
 
 def decide_throttle(prev, readings, t, stop_c):
-    """温控档位（纯函数）。readings: battery_temp_c / cpu_temp_c / thermal_status（可为 None）。
-    返回 (档位, 原因)，档位是 none / reduced / paused / stop。暂停后降到 resume 以下先回到降速档，再按滞回回到不限。"""
+    """温控判断（纯函数）。readings: battery_temp_c / cpu_temp_c / thermal_status（可为 None）。
+    返回 (结论, 原因)，结论是：
+    - stop：到硬上限，马上停止任务；
+    - hot：到「过热」档（*_pause_c / status_pause），持续 hot_confirm_s 就停止任务、交回重排；
+    - reduced：到降速档，只上报、不接新任务，不动 ffmpeg；降到 resume 以下才回到 none（滞回，免得来回跳）；
+    - none。
+    不再暂停 ffmpeg：M-736 实测 hevc_mediacodec + ffmpeg 9.1 被 SIGSTOP / SIGCONT 十来个周期后卡死不恢复。"""
     b, c, st = readings.get("battery_temp_c"), readings.get("cpu_temp_c"), readings.get("thermal_status")
 
     def ge(v, k):
@@ -279,11 +290,7 @@ def decide_throttle(prev, readings, t, stop_c):
     if st is not None and st >= int(t["status_pause"]):
         hot.append("Thermal Status %d" % st)
     if hot:
-        return "paused", "、".join(hot) + " 到暂停档"
-    cool = (b is None or b <= float(t["battery_resume_c"])) and (c is None or c <= float(t["cpu_resume_c"])) \
-        and (st is None or st < int(t["status_reduce"]))
-    if prev == "paused" and not cool:
-        return "paused", "等降温"
+        return "hot", "、".join(hot) + " 到过热档"
     warm = []
     if ge(b, "battery_reduce_c"):
         warm.append("电池 %.1f°C" % b)
@@ -293,21 +300,26 @@ def decide_throttle(prev, readings, t, stop_c):
         warm.append("Thermal Status %d" % st)
     if warm:
         return "reduced", "、".join(warm) + " 到降速档"
-    if prev in ("paused", "reduced") and not cool:
+    cool = (b is None or b <= float(t["battery_resume_c"])) and (c is None or c <= float(t["cpu_resume_c"])) \
+        and (st is None or st < int(t["status_reduce"]))
+    if prev in ("reduced", "hot") and not cool:
         return "reduced", "降温中（滞回）"
-    if prev == "paused":
-        return "reduced", "降温后继续（先降速）"
     return "none", ""
 
 
-def duty_should_run(level, elapsed, duty, period):
-    """降速档按占空比跑：每个周期前 duty 比例的时间跑，其余时间暂停。"""
-    if level == "none":
-        return True
-    if level == "paused":
-        return False
-    period = max(0.2, float(period))
-    return (elapsed % period) < max(0.05, min(1.0, float(duty))) * period
+def retry_threads(cpu_cfg, throttle_cfg, thermal_stops, cpu_count=None):
+    """同一部片在这台手机上因过热被停过 thermal_stops 次：解码线程按次数减半（不低于 min_threads）。
+    没被停过、或关掉了 retry_threads_halving：返回 None（用 cpu.threads 原样）。cpu.threads 是 0（ffmpeg 自动）时按 CPU 核数算。"""
+    if thermal_stops <= 0 or not throttle_cfg.get("retry_threads_halving", True):
+        return None
+    base = int((cpu_cfg or {}).get("threads") or 0) or int(cpu_count or os.cpu_count() or 8)
+    return max(int(throttle_cfg.get("min_threads", 1)), base >> int(thermal_stops))
+
+
+def source_key(request):
+    """认「同一部片」用：原片（路径 / 名字 / URI）+ 成品名。调度服务每次派发的 worker 任务 id 都不一样，不能用 id。"""
+    src = request.get("source") or {}
+    return (src.get("path") or src.get("name") or src.get("uri"), (request.get("output") or {}).get("basename"))
 
 
 def launch_prefix(cpu, which=shutil.which):
@@ -1137,12 +1149,12 @@ class Worker:
         for sub in embedded:
             self._track_part(job["id"], sub["path"] + ".part")
         input_args = self.cfg["storage"]["http_input_args"] if kind == "http" else ()
-        args = build_ffmpeg_args(self.cfg, src, probe, target, part, embedded, input_args)
+        args = build_ffmpeg_args(self._encode_cfg(job), src, probe, target, part, embedded, input_args)
 
         awake = KeepAwake(self.cfg["keep_awake"])
         awake.start()
         try:
-            self._encode(job, args, duration)
+            self._encode(job, args, duration, part)
 
             # ---- 本地校验
             self._set_phase(job, "verifying", "verifying")
@@ -1292,7 +1304,20 @@ class Worker:
             raise JobFailure("output_busy", "%s 正在被写" % part, True)
         self._track_part(job_id, part)
 
-    def _encode(self, job, args, duration):
+    def _encode_cfg(self, job):
+        """这部片在这台手机上因过热被停过的，解码线程减半再跑（见 retry_threads）；否则用原配置。"""
+        key = source_key(job["request"])
+        with self.lock:
+            stops = sum(1 for j in self.jobs.values()
+                        if j is not job and j.get("state") == "failed" and (j.get("error") or {}).get("code") == "thermal"
+                        and source_key(j.get("request") or {}) == key)
+        threads = retry_threads(self.cfg["cpu"], self.cfg["throttle"], stops)
+        if threads is None:
+            return self.cfg
+        tow_api.log("任务 %s：这部片在本机因过热停过 %d 次，解码线程降到 %d" % (job["id"], stops, threads))
+        return dict(self.cfg, cpu=dict(self.cfg["cpu"], threads=threads))
+
+    def _encode(self, job, args, duration, part=None):
         tcfg, mcfg, th = self.cfg["thermal"], self.cfg["mutex"], self.cfg["throttle"]
         prefix, missing = launch_prefix(self.cfg["cpu"])
         if missing:
@@ -1315,11 +1340,11 @@ class Worker:
             t.start()
         next_thermal = next_mutex = 0.0
         stop_reason = None
-        level = "none"
-        level_since = time.time()
-        stopped = False
-        pause_started = None
-        paused_total = 0.0
+        level = "none"                 # 上报的档位：none / reduced（过热确认期间也报 reduced）
+        hot_since = None
+        hot_confirm = float(th.get("hot_confirm_s", 30.0))
+        stall_s = float((self.cfg.get("watchdog") or {}).get("stall_s") or 0)
+        last_sig, last_move = None, time.time()
         try:
             while proc.poll() is None:
                 now = time.time()
@@ -1329,27 +1354,32 @@ class Worker:
                     if new == "stop":
                         stop_reason = JobFailure("thermal", why + "，已停止", True)
                         break
+                    if new == "hot":
+                        # 不暂停 ffmpeg（MediaCodec 被 SIGSTOP 会卡死）：过热持续 hot_confirm_s 就停止、交回重排
+                        if hot_since is None:
+                            hot_since = now
+                            tow_api.log("任务 %s 过热（%s），持续 %d 秒就停止" % (job["id"], why, int(hot_confirm)))
+                        if now - hot_since >= hot_confirm:
+                            stop_reason = JobFailure("thermal", "%s，持续 %d 秒，已停止并交回重新排队" % (why, int(now - hot_since)), True)
+                            break
+                        new = "reduced"
+                    else:
+                        hot_since = None
                     if new != level:
                         tow_api.log("任务 %s 温控：%s -> %s（%s）" % (job["id"], level, new, why))
-                        level, level_since = new, now
+                        level = new
                         with self.lock:
                             self.throttle = level
-                if level == "paused":
-                    if pause_started is None:
-                        pause_started = now
-                    if now - pause_started > float(th["max_pause_s"]):
-                        stop_reason = JobFailure("thermal", "温控暂停超过 %d 秒，停止并交回重新排队" % int(float(th["max_pause_s"])), True)
-                        break
-                elif pause_started is not None:
-                    paused_total += now - pause_started
-                    pause_started = None
-                run = duty_should_run(level, now - level_since, th["reduce_duty"], th["duty_period_s"])
-                if run and stopped:
-                    _signal_group(proc, signal.SIGCONT)
-                    stopped = False
-                elif not run and not stopped:
-                    _signal_group(proc, signal.SIGSTOP)
-                    stopped = True
+                # 看门狗：进度（out_time）和成品文件（大小、修改时间）stall_s 秒都没变就判卡死。
+                # 看文件是为了收尾阶段（例如 faststart 搬 moov）out_time 不再变、但文件还在写的情况
+                out_now = progress["out_time_s"]
+                sig = (out_now, _file_sig(part))
+                if sig != last_sig:
+                    last_sig, last_move = sig, now
+                elif stall_s > 0 and now - last_move >= stall_s:
+                    stop_reason = JobFailure("stalled", "ffmpeg 进度 %d 秒没动（停在 %.1f 秒），判定卡死，已停止" % (int(now - last_move), out_now), True)
+                    tow_api.log("任务 %s：%s" % (job["id"], stop_reason.message))
+                    break
                 with self.lock:
                     cancelled = bool(self.cancel_flags.get(job["id"]))
                     out_t = progress["out_time_s"]
@@ -1361,7 +1391,6 @@ class Worker:
                         if progress["speed"] and duration and duration > out_t else None,
                         "phase": "encoding",
                         "throttle": level,
-                        "paused_s": round(paused_total + (now - pause_started if pause_started else 0.0), 1),
                     }
                     job["updated_at"] = tow_api.utc_now()
                 if cancelled:
@@ -1389,6 +1418,16 @@ class Worker:
         self._check_cancel(job["id"])
 
 
+def _file_sig(path):
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
 def _signal_group(proc, sig):
     try:
         os.killpg(proc.pid, sig)
@@ -1401,7 +1440,7 @@ def _signal_group(proc, sig):
 
 def _terminate(proc):
     _signal_group(proc, signal.SIGTERM)
-    _signal_group(proc, signal.SIGCONT)   # 被温控暂停的进程要继续才能处理 SIGTERM
+    _signal_group(proc, signal.SIGCONT)   # 万一进程被别人（例如人工 kill -STOP）停住，要继续才能处理 SIGTERM
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
