@@ -719,8 +719,7 @@ def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs,
 
 
 def estimate_bytes(target, duration_s):
-    kbps = target["video"]["bitrate_kbps"] + target["audio"]["bitrate_kbps"]
-    return int(kbps * 1000 / 8 * duration_s * 1.05)
+    return tow_api.estimate_output_bytes(target, duration_s)
 
 
 def verify_output(summary, target, source_duration, vcfg):
@@ -805,6 +804,7 @@ class Worker:
                        "thermal_status": None, "throttle": "none", "updated_at": None}
         self._tools = None
         self._health_cache = (0.0, None)
+        self._guard_next = {}           # job_id -> 下次在编码之后的阶段看读数的时间（见 _guard）
         self._load()
 
     # ---------------------------------------------------------- 持久化
@@ -1210,12 +1210,28 @@ class Worker:
                     self.current = None
                     self.throttle = "none"
                     self.cancel_flags.pop(job["id"], None)
+                    self._guard_next.pop(job["id"], None)
                     self._health_cache = (0.0, None)
 
     def _check_cancel(self, job_id):
         with self.lock:
             if self.cancel_flags.get(job_id):
                 raise Cancelled()
+
+    def _guard(self, job_id, force=False):
+        """编码结束之后（校验、算哈希、上传）的检查：人工取消，以及读数过期 / 电量到下限（和编码时同样的规则，C2 / C3）。
+        读数每 thermal.poll_s 看一次（local 模式要读本机）；force 时马上看。中止抛 JobFailure（可重试），上传中途中止时存储端丢掉没传完的临时文件。"""
+        self._check_cancel(job_id)
+        now = time.time()
+        if not force and now < self._guard_next.get(job_id, 0.0):
+            return
+        self._guard_next[job_id] = now + float(self.cfg["thermal"]["poll_s"])
+        self.read_device()
+        with self.lock:
+            abort = device_abort(self.sample, self.clock(), self.cfg["device"])
+        if abort:
+            tow_api.log("任务 %s（编码之后）：%s" % (job_id, abort[1]))
+            raise JobFailure(abort[0], abort[1], True)
 
     def _track_part(self, job_id, path):
         with self.lock:
@@ -1312,9 +1328,9 @@ class Worker:
         try:
             self._encode(job, args, duration, part)
 
-            # ---- 本地校验
+            # ---- 本地校验（之后的阶段也要守住读数过期和电量下限，见 _guard）
             self._set_phase(job, "verifying", "verifying")
-            self._check_cancel(job["id"])
+            self._guard(job["id"], force=True)
             out_probe = self._probe(part)
             if out_probe is None:
                 raise JobFailure("verify_failed", "ffprobe 读不了成品", True)
@@ -1322,6 +1338,7 @@ class Worker:
             problems = verify_output(summary, target, duration, self.cfg["verify"])
             if problems:
                 raise JobFailure("verify_failed", "; ".join(problems), True)
+            self._guard(job["id"], force=True)      # ffprobe 读大文件可能要一阵
 
             # ---- 外挂字幕（先放在成品旁边：path 方式就是最终位置，upload 方式是暂存目录）
             sidecars = []
@@ -1346,7 +1363,7 @@ class Worker:
                 if self._place(tmp, ext["path"], shared=not upload):
                     sidecars.append({"path": ext["path"], "language": ext["language"], "format": ext["format"], "origin": "external"})
 
-            self._check_cancel(job["id"])
+            self._guard(job["id"], force=True)
             if upload:
                 os.replace(part, final)
                 result_path, sidecars = self._upload_outputs(job, upload, final, sidecars)
@@ -1390,7 +1407,7 @@ class Worker:
         self._set_phase(job, "verifying", "uploading", upload_percent=0.0)
 
         def check():
-            self._check_cancel(job["id"])
+            self._guard(job["id"])
 
         def progress(sent, _size, offset):
             with self.lock:
@@ -1406,6 +1423,7 @@ class Worker:
             res = None
             retries = int(self.cfg["storage"]["upload_retries"])
             for attempt in range(retries + 1):
+                self._guard(job["id"], force=True)     # 每次（重）传之前都看一次，重试前的等待里读数可能过期
                 try:
                     res = tow_files.upload(tow_files.join(base, name), path, sha256=sha,
                                            timeout=float(self.cfg["storage"]["upload_timeout_s"]), check=check,

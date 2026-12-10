@@ -246,6 +246,12 @@ def _video_reason(vt, c):
     return None
 
 
+def estimate_output_bytes(target, duration_s):
+    """成品大小估算：目标音视频码率 × 时长，多留 5%（容器开销、VBR 波动）。worker 查本机空间、调度服务派单前查 NAS 空间共用。"""
+    kbps = target["video"]["bitrate_kbps"] + target["audio"]["bitrate_kbps"]
+    return int(kbps * 1000 / 8 * float(duration_s) * 1.05)
+
+
 def canonical(obj):
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 

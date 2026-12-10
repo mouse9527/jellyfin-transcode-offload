@@ -16,6 +16,7 @@
 - **原片和成品放在哪（存储后端可替换）**：`capabilities.storage` 声明后端支持哪些方式，缺省等价于 `{source: [path], output: [path]}`。
   - `source.path`（或 `file://`）+ `output.directory`：后端能直接访问存储（将来能挂载 NAS 的机器）。路径是被调用方命名空间里的绝对路径；调用方（Jellyfin 插件）发 Jellyfin 看到的路径，调度服务按 ConfigMap 里的映射表换掉，再把结果路径换回来。
   - `source.uri`（`http(s)://`，必须支持 Range）+ `output.upload.url`：后端不能挂存储（小米 14 内核没有 NFS/SMB 客户端，M-728）。调度服务为每次派发生成一次性授权，原片从 HTTP 源读，成品在后端本地写好、校验后按下面的「存储协议」上传，由调度服务写进原片目录。原片文件名放在 `source.name`，原片旁的外挂字幕由调度服务列在 `source.external_subtitles`。
+  - `source.duration_s`（可选，秒）：原片时长。调度服务按「时长 × 目标音视频码率」估算成品大小、派单前查空间，不转给 worker；不知道就不给（调度服务按配置的保守时长估）。
   - `path` / `uri` 二选一，`directory` / `upload` 二选一，否则 400。`nfs://` 等用户态方式 v1 不做（Termux 的 ffmpeg 不支持，M-728）。
 - **成品**：写到 `<目录>/<basename>.mp4.part`（upload 方式下是后端本地目录），校验通过后改名为 `<basename>.mp4`（upload 方式下上传并由存储端放好）；外挂字幕写成 `<basename>.<语言>.<srt|ass|…>`。已存在的同名文件一律不覆盖。`DELETE` 取消并删掉 `.part`，不删已完成的成品。
 - **设备状态和温控**：手机 worker 在 `capabilities.device` 报电池温度、电量、是否在充电、CPU 温度、Thermal Status 和温控档位（`none` / `reduced`）；调度服务在 `workers[].device` 原样转出。worker 不再暂停 ffmpeg（M-736：`hevc_mediacodec` 被 SIGSTOP 后会卡死），过热就停止任务（`thermal`，可重试）；`paused` 档和 `progress.paused_s` 保留在 schema 里只为兼容，当前实现不再报。ffmpeg 进度长时间不动的任务以 `stalled`（可重试）结束。`capabilities.ffmpeg_version` 只用于展示，能力按编码器是否可用判断。
@@ -40,7 +41,7 @@
   只用 worker 本机的单调时钟和读数年龄，不比较两边的时钟。同一份采样重复推送不续期；`age_s ≥ stale_s` 收到就算过期。
 - worker 的状态（`capabilities.health_reasons`）：还没有读数 `device_unknown`；过了截止点 `device_stale`；电量 < `min_level_start` `battery_low:NN%`；
   没插电（`plugged` 里没有 `ac` / `usb`，不看电流方向）`unplugged`。这几种都是 healthy、不接任务。
-- 跑的过程中：过了截止点就中止（`device_stale`），电量 ≤ `min_level_stop` 就中止（`battery_low`），都可重试；拔电不中止。
+- 跑的过程中：过了截止点就中止（`device_stale`），电量 ≤ `min_level_stop` 就中止（`battery_low`），都可重试；拔电不中止。编码结束后的校验、算哈希和上传同样守住这两条（上传到一半中止时存储端丢掉没传完的临时文件）。
 - `DeviceStatus` 新增可选字段 `plugged`（供电来源数组，空 = 没插电，null = 不知道）、`source`（`local` / `push`）、`collected_at`、`stale`。
 
 ## 挂起（调度服务，M-747）

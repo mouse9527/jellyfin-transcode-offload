@@ -235,49 +235,80 @@ class PowerAbortTransaction(unittest.TestCase):
 
 
 class Space(unittest.TestCase):
-    """C5：派单前查成品目录剩余空间（门槛 + 预估成品大小），不够就留在队里。"""
+    """C5：派单前查成品目录剩余空间（门槛 + 预估成品大小），不够就留在队里。
+    预估 = 目标音视频码率 × 原片时长 × 1.05（不看原片大小）；请求没给时长按 space.unknown_duration_s 估。"""
+
+    MIN_FREE = 1000
 
     def setUp(self):
-        self.env = sf.Env(n_workers=1, space={"min_free_bytes": 1000})
-        self.free = [10 ** 6]
+        self.env = sf.Env(n_workers=1, space={"min_free_bytes": self.MIN_FREE, "unknown_duration_s": 3600})
+        self.free = [10 ** 15]
         self.seen = []
 
         def usage(path):
             self.seen.append(path)
-            return types.SimpleNamespace(total=10 ** 9, used=0, free=self.free[0])
+            return types.SimpleNamespace(total=10 ** 16, used=0, free=self.free[0])
         self.env.sched.disk_usage = usage
 
     def tearDown(self):
         self.env.cleanup()
 
-    def req(self, job_id, size):
-        r = sf.request(job_id, name=job_id.upper())
-        r["source"]["size_bytes"] = size
+    def req(self, job_id, duration=None, size=None):
+        r = sf.request(job_id, name=job_id.upper())          # 目标 35000 + 384 kbps
+        if duration is not None:
+            r["source"]["duration_s"] = duration
+        if size is not None:
+            r["source"]["size_bytes"] = size
         return r
 
-    def test_keeps_job_queued_until_space(self):
-        self.free[0] = 1000 + 4999
-        self.env.client.submit(self.req("sp-1", 5000))
+    def estimate(self, duration):
+        return tow_api.estimate_output_bytes(sf.request("x")["target"], duration)
+
+    def test_estimate_formula(self):
+        # 两小时、目标 35 Mbps 视频 + 384 kbps 音频：约 33.4 GB（审查举例：15 Mbps 的原片只有约 13.5 GB）
+        self.assertEqual(self.estimate(7200), int(35384 * 1000 / 8 * 7200 * 1.05))
+        self.assertGreater(self.estimate(7200), 33 * 10 ** 9)
+        req = self.req("e-1")
+        self.assertEqual(tow_scheduler.estimate_output(req, {"unknown_duration_s": 14400}), self.estimate(14400))
+        self.assertEqual(tow_scheduler.estimate_output(self.req("e-2", duration=60), {}), self.estimate(60))
+
+    def test_target_bigger_than_source_waits(self):
+        # 原片 15 Mbps、两小时 ≈ 13.5 GB；成品按 35 Mbps 估 ≈ 33.4 GB。剩余空间介于两者之间：不派
+        source_size = int(15000 * 1000 / 8 * 7200)
+        self.free[0] = self.MIN_FREE + source_size + 10 ** 9
+        self.assertLess(self.free[0], self.MIN_FREE + self.estimate(7200))
+        self.env.client.submit(self.req("sp-1", duration=7200, size=source_size))
         time.sleep(0.4)
         self.assertEqual(self.env.client.get("sp-1")["state"], "queued", "剩余 < 门槛 + 预估成品，不派")
         self.assertEqual(self.env.fakes["phone-a"].submits, [])
-        self.assertTrue(self.seen)
         self.assertEqual(self.seen[-1], "/media/videostation/Movie/SP-1", "local_path_map 为空：同一路径")
-        self.free[0] = 1000 + 5000
+        self.free[0] = self.MIN_FREE + self.estimate(7200)
         self.assertEqual(self.env.wait("sp-1", lambda j: j["state"] in TERMINAL)["state"], "succeeded")
+        sent = self.env.fakes["phone-a"].submits[0]
+        self.assertNotIn("duration_s", sent["source"], "片长只给调度服务估空间用，不转给 worker")
+        self.assertEqual(sent["source"]["size_bytes"], source_size)
 
-    def test_small_job_can_go_while_big_one_waits(self):
-        self.free[0] = 1000 + 3000
-        self.env.client.submit(self.req("big-1", 10 ** 6))
-        self.env.client.submit(self.req("small-1", 2000))
-        self.assertEqual(self.env.wait("small-1", lambda j: j["state"] in TERMINAL)["state"], "succeeded")
-        self.assertEqual(self.env.client.get("big-1")["state"], "queued")
+    def test_unknown_duration_uses_configured_hours(self):
+        # 没给片长：按 unknown_duration_s（这里 1 小时）估
+        self.free[0] = self.MIN_FREE + self.estimate(3600) - 1
+        self.env.client.submit(self.req("sp-3"))
+        time.sleep(0.4)
+        self.assertEqual(self.env.client.get("sp-3")["state"], "queued")
+        self.free[0] = self.MIN_FREE + self.estimate(3600)
+        self.assertEqual(self.env.wait("sp-3", lambda j: j["state"] in TERMINAL)["state"], "succeeded")
+
+    def test_short_job_can_go_while_long_one_waits(self):
+        self.free[0] = self.MIN_FREE + self.estimate(600)
+        self.env.client.submit(self.req("long-1", duration=7200))
+        self.env.client.submit(self.req("short-1", duration=600))
+        self.assertEqual(self.env.wait("short-1", lambda j: j["state"] in TERMINAL)["state"], "succeeded")
+        self.assertEqual(self.env.client.get("long-1")["state"], "queued")
 
     def test_unknown_space_does_not_dispatch(self):
         def broken(_path):
             raise FileNotFoundError("no mount")
         self.env.sched.disk_usage = broken
-        self.env.client.submit(self.req("sp-2", 10))
+        self.env.client.submit(self.req("sp-2", duration=10))
         time.sleep(0.4)
         self.assertEqual(self.env.client.get("sp-2")["state"], "queued")
 

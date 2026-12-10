@@ -1,9 +1,12 @@
 """worker 的设备读数和电量规则（M-747 C2 / C3）：推送读数、唯一截止点、状态表的每一行和每个转换、跑的过程中中止。"""
 
+import os
 import time
 import unittest
+from unittest import mock
 
 import tow_api
+import tow_files
 import tow_worker
 import worker_fixture
 from test_worker_behaviour import TOKEN, Harness
@@ -325,6 +328,91 @@ class PushAborts(PushHarness):
         reasons = self.c.capabilities()["health_reasons"]
         self.assertIn("unplugged", reasons)
         self.assertIn("battery_low:50%", reasons)
+
+
+class PostEncodeVerify(PushHarness):
+    """编码结束之后（本地校验）读数过期：同样中止（device_stale），不放成品。"""
+    cfg_over = {"device": dict(RULES, stale_s=10.0), "thermal": {"poll_s": 0.1}}
+
+    def test_stale_during_verify_aborts(self):
+        self.env.set_ctl(slow_seconds=0.5)
+        jumped = []
+        orig = self.worker._probe
+
+        def probe(path):
+            out = orig(path)
+            if path.endswith(".mp4.part"):          # 校验成品时：源端停更，本机时钟走过截止点
+                jumped.append(path)
+                self.worker.clock = lambda: time.monotonic() + 1000
+            return out
+        self.worker._probe = probe
+        self.fresh()                                # 一份读数够编码用（stale_s 10 秒，编码 0.5 秒）
+        _, _, req = self.submit(slow=True)
+        job = self.wait(req["id"])
+        self.assertTrue(jumped, "要真的走到校验成品这一步")
+        self.assertEqual((job["state"], job["error"]["code"], job["error"]["retryable"]), ("failed", "device_stale", True), job)
+        d = self.dir_of(req)
+        self.assertFalse([n for n in os.listdir(d) if n.endswith(".mp4") or n.endswith(".part")], os.listdir(d))
+
+
+class PostEncodeUpload(unittest.TestCase):
+    """上传阶段（算哈希、传成品）也守住读数过期和电量下限：中止后不再往存储写（存储端丢掉没传完的临时文件）。"""
+
+    def setUp(self):
+        self.env = worker_fixture.Env(device=dict(RULES))
+        self.w = tow_worker.Worker(self.env.cfg)
+        self.t = [1000.0]
+        self.w.clock = lambda: self.t[0]
+        self.w.push_device(report(collected=WALL, age=0.0))
+        self.final = os.path.join(self.env.tmp, "A - 2160p.mp4")
+        with open(self.final, "wb") as f:
+            f.write(b"x" * 4096)
+        self.job = {"id": "pe-1", "state": "verifying", "progress": {}, "updated_at": None}
+        self.calls = []
+
+    def tearDown(self):
+        self.env.cleanup()
+
+    def upload(self, action, rounds):
+        def fake(url, path, sha256=None, timeout=None, check=None, progress=None):
+            self.calls.append(url)
+            for i in range(rounds):
+                action(i)
+                time.sleep(0.15)                    # 超过 poll_s（0.1）：下一次 check 会看读数
+                check()
+            return {"path": "/nas/" + os.path.basename(path), "size_bytes": os.path.getsize(path), "sha256": sha256}
+        with mock.patch.object(tow_files, "upload", fake):
+            return self.w._upload_outputs(self.job, "http://files.invalid/files/v1/tok/out/", self.final, [])
+
+    def test_stale_during_upload_aborts(self):
+        def action(i):
+            if i == 2:
+                self.t[0] += 100                    # 源端停更：过了截止点
+        with self.assertRaises(tow_worker.JobFailure) as cm:
+            self.upload(action, 30)
+        self.assertEqual((cm.exception.code, cm.exception.retryable), ("device_stale", True))
+        self.assertEqual(len(self.calls), 1, "中止不是传输错误，不重传")
+
+    def test_low_battery_during_upload_aborts(self):
+        def action(i):
+            if i == 2:
+                self.w.push_device(report(collected=WALL + 30, age=0.0, level=30))
+        with self.assertRaises(tow_worker.JobFailure) as cm:
+            self.upload(action, 30)
+        self.assertEqual((cm.exception.code, cm.exception.retryable), ("battery_low", True))
+
+    def test_unplugged_during_upload_finishes(self):
+        def action(i):
+            self.w.push_device(report(collected=WALL + 1 + i, age=0.0, level=50, plugged=()))
+        path, sidecars = self.upload(action, 3)
+        self.assertEqual((path, sidecars), ("/nas/A - 2160p.mp4", []))
+
+    def test_stale_before_upload_does_not_start_it(self):
+        self.t[0] += 100
+        with self.assertRaises(tow_worker.JobFailure) as cm:
+            self.upload(lambda i: None, 1)
+        self.assertEqual(cm.exception.code, "device_stale")
+        self.assertEqual(self.calls, [], "算哈希时就发现过期，不开始上传")
 
 
 if __name__ == "__main__":

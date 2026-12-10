@@ -44,6 +44,8 @@ public sealed class JobSource
 {
     [JsonPropertyName("path")] public string Path { get; set; } = string.Empty;
     [JsonPropertyName("size_bytes")] public long? SizeBytes { get; set; }
+    /// <summary>原片时长（秒，Jellyfin 的 RunTimeTicks），调度服务据此按目标码率估算成品大小、派单前查空间；不知道就不发。</summary>
+    [JsonPropertyName("duration_s")] public double? DurationSeconds { get; set; }
 }
 
 public sealed class JobOutput

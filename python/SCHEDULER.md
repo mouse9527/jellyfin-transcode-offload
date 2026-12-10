@@ -14,7 +14,7 @@
 | 设备状态 | worker 能力里的 `device`（电池 / CPU 温度、电量、充电、插电来源 `plugged`、读数来源和是否过期、温控档位）和 `ffmpeg_version` 原样转进 `capabilities.workers[]`，插件队列页显示 |
 | 读数转发 | worker 配了 `metrics_url`（phone-metrics 的 `/api/v1/phones/<名字>`）就每 `metrics.poll_s`（15s）取一次，新鲜的推给 worker（`POST /v1/device`）。失败只记日志和状态。见下面「读数转发」 |
 | 电源 / 读数中止 | `battery_low`、`device_stale` 不计失败次数，但单独计次（`power_aborts`）：排序时和过热次数相加，同优先级里被打断少的先派；同一任务到 `max_power_aborts`（默认 2，0 = 不挂起）次就**挂起**：不再自动派，对外仍是 `queued`，另带 `hold`；管理接口放回。见下面「挂起」 |
-| 空间 | `space.min_free_bytes` > 0 时，派单前看成品目录（按 `local_path_map` 映射成本服务的挂载路径）的剩余空间：要 ≥ 门槛 + 预估成品大小（原片大小：请求里的 `size_bytes`，没有就看文件），不够或查不了就留在队里，每 `log_every_s` 记一次日志。部署用 1 TiB |
+| 空间 | `space.min_free_bytes` > 0 时，派单前看成品目录（按 `local_path_map` 映射成本服务的挂载路径）的剩余空间：要 ≥ 门槛 + 预估成品大小，不够或查不了就留在队里，每 `log_every_s` 记一次日志。部署用 1 TiB。预估成品大小 = 片长 × 目标音视频码率之和 × 1.05（和 worker 开跑前的估算同一个公式）；片长用请求里的 `source.duration_s`（插件从 Jellyfin 条目带过来），请求没给就按 `space.unknown_duration_s`（默认 14400 秒 = 4 小时）估，宁可多留。不用原片大小：目标码率可能比原片高（低码率原片转 35 Mbps 时成品比原片大）。`duration_s` 只给调度服务用，不转给 worker |
 | 路径映射 | `path_map` 最长前缀：`/media/videostation` ↔ `/mnt/nas/VideoStation`（可按 worker 覆盖）；`..` 跳出映射目录的路径拒绝；映射不了 400 `path_not_mapped` |
 | 优先级 | `priority` 大的先派，其次按提交时间 |
 | 暂停 / 时间窗 | 配置 `paused: true` 只排队不派（改了要重启，也不挡提交）；`dispatch_windows: ["00:00-08:00"]` 只在窗口内派（本地时间，容器 `TZ=Asia/Shanghai`） |

@@ -64,9 +64,10 @@ DEFAULT_CONFIG = {
     "max_power_aborts": 2,
     # 读数转发：worker 配 metrics_url 才转发；poll_s 取数间隔（phone-metrics 30 秒采一次）
     "metrics": {"poll_s": 15.0, "timeout_s": 5.0},
-    # 派单前查成品目录的剩余空间：剩余 < min_free_bytes + 预估成品大小（原片大小）就不派、留在队里。0 = 不查。
+    # 派单前查成品目录的剩余空间：剩余 < min_free_bytes + 预估成品大小就不派、留在队里。0 = 不查。
     # 成品目录按 local_path_map 映射成本服务的挂载路径（本服务要能看到片库）
-    "space": {"min_free_bytes": 0, "log_every_s": 600.0},
+    # 预估成品大小 = 目标音视频码率 × 原片时长（请求的 source.duration_s）× 1.05；不知道时长就按 unknown_duration_s（4 小时）估，偏保守
+    "space": {"min_free_bytes": 0, "unknown_duration_s": 14400.0, "log_every_s": 600.0},
     "tick_s": 5.0,
     "health_s": 60.0,
     "lost_after_s": 900.0,
@@ -228,6 +229,14 @@ def metrics_to_report(snap, extra_age_s=0.0):
         "cpu_temp_c": num(thermal.get("cpu_max_celsius")),
         "thermal_status": integer(thermal.get("status_code"), 0),
     }, None
+
+
+def estimate_output(req, space_cfg):
+    """派单前的成品大小预估（字节）：目标音视频码率 × 原片时长 × 1.05；请求里没有时长就按 space.unknown_duration_s 算。"""
+    duration = req["source"].get("duration_s")
+    if not duration:
+        duration = float(space_cfg.get("unknown_duration_s") or 14400.0)
+    return tow_api.estimate_output_bytes(req["target"], duration)
 
 
 def fetch_json(url, timeout):
@@ -1159,27 +1168,28 @@ class Scheduler:
         return lambda r: (-int(json.loads(r["request"]).get("priority", 0)), hot.get(r["id"], 0) + power.get(r["id"], 0), r["created_at"])
 
     def _space_ok(self, r, req, now):
-        """成品目录剩余空间 ≥ space.min_free_bytes + 预估成品大小才派。预估用原片大小（请求里的 size_bytes，没有就看文件）：
-        转码目标码率一般比原片低，原片大小是偏保守的上限。查不了（目录不可见）也不派，免得转了几个小时最后上传被拒。"""
-        need_free = int((self.cfg.get("space") or {}).get("min_free_bytes") or 0)
+        """成品目录剩余空间 ≥ space.min_free_bytes + 预估成品大小才派。预估按目标码率 × 原片时长（不看原片大小：
+        目标码率可能比原片高，例如 15 Mbps 的原片转 35 Mbps，成品比原片大一倍多）；请求没给时长就按 unknown_duration_s 估。
+        查不了（目录不可见）也不派，免得转了几个小时最后上传被拒。"""
+        space = self.cfg.get("space") or {}
+        need_free = int(space.get("min_free_bytes") or 0)
         if need_free <= 0:
             return True
-        src = map_local(req["source"]["path"], self.cfg["local_path_map"])
         out_dir = map_local(req["output"].get("directory") or posixpath.dirname(req["source"]["path"]), self.cfg["local_path_map"])
-        estimate = req["source"].get("size_bytes")
+        estimate = estimate_output(req, space)
         try:
-            if estimate is None:
-                estimate = os.path.getsize(src) if src else 0
             free = self.disk_usage(out_dir).free if out_dir else None
         except OSError as e:
             free, problem = None, "查不了剩余空间：%r" % e
         else:
             problem = None if free is not None else "成品目录映射不到本服务的挂载路径"
-        if problem is None and free >= need_free + int(estimate or 0):
+        if problem is None and free >= need_free + estimate:
             return True
         if problem is None:
-            problem = "剩余 %.1f GiB，要求 ≥ %.1f GiB（门槛）+ %.1f GiB（预估成品）" % (
-                free / 1024 ** 3, need_free / 1024 ** 3, int(estimate or 0) / 1024 ** 3)
+            basis = "按片长 %d 秒" % int(req["source"]["duration_s"]) if req["source"].get("duration_s") \
+                else "请求没给片长，按 %d 小时" % int(float(space.get("unknown_duration_s") or 14400.0) / 3600)
+            problem = "剩余 %.1f GiB，要求 ≥ %.1f GiB（门槛）+ %.1f GiB（预估成品，%s × 目标码率）" % (
+                free / 1024 ** 3, need_free / 1024 ** 3, estimate / 1024 ** 3, basis)
         last = self._space_logged.get(r["id"])
         if last is None or now - last >= float(self.cfg["space"].get("log_every_s") or 600):
             self._space_logged[r["id"]] = now
@@ -1239,6 +1249,7 @@ class Scheduler:
     def _send_unlocked(self, r, req, name, now):
         w = self.workers[name]
         wreq = copy.deepcopy(req)
+        wreq["source"].pop("duration_s", None)      # 只给本服务估空间用，不转给 worker（旧版 worker 的 schema 不认识）
         n = int(r["dispatches"]) + 1
         wreq["id"] = worker_job_id(r["id"], n)
         token = None

@@ -342,7 +342,12 @@ public sealed class OffloadEngine : IDisposable
         var request = new JobRequest
         {
             Id = entry.JobId,
-            Source = new JobSource { Path = entry.SourcePath, SizeBytes = entry.SourceSize },
+            Source = new JobSource
+            {
+                Path = entry.SourcePath,
+                SizeBytes = entry.SourceSize,
+                DurationSeconds = entry.SourceDurationSeconds is double d && d > 0 ? d : null,
+            },
             Output = new JobOutput { Basename = entry.Basename },
             Target = entry.Target,
             Priority = entry.Priority,

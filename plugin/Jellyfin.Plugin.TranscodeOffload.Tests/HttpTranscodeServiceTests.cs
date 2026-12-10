@@ -42,6 +42,19 @@ public class HttpTranscodeServiceTests
     }
 
     [Fact]
+    public async Task SubmitSendsSourceDurationForSpaceEstimate()
+    {
+        // 调度服务按 时长 × 目标码率 估算成品大小、派单前查空间（M-747 C5）
+        var h = new Handler((_, _) => Json(HttpStatusCode.Accepted, "{\"id\":\"jf-0123456789abcdef-1\",\"state\":\"queued\",\"attempts\":0}"));
+        var request = Request();
+        request.Source.DurationSeconds = 7200.5;
+        await Service(h).SubmitAsync(request, CancellationToken.None);
+        var (_, body) = Assert.Single(h.Seen);
+        using var doc = JsonDocument.Parse(body!);
+        Assert.Equal(7200.5, doc.RootElement.GetProperty("source").GetProperty("duration_s").GetDouble());
+    }
+
+    [Fact]
     public async Task SubmitSendsBearerAndSnakeCaseWithoutNulls()
     {
         var h = new Handler((_, _) => Json(HttpStatusCode.Accepted, "{\"id\":\"jf-0123456789abcdef-1\",\"state\":\"queued\",\"attempts\":0,\"extra\":1}"));
@@ -58,6 +71,7 @@ public class HttpTranscodeServiceTests
         Assert.Equal("5.1", root.GetProperty("target").GetProperty("video").GetProperty("level").GetString());
         Assert.False(root.TryGetProperty("priority", out _));
         Assert.False(root.GetProperty("source").TryGetProperty("size_bytes", out _));
+        Assert.False(root.GetProperty("source").TryGetProperty("duration_s", out _));
         Assert.False(root.GetProperty("output").TryGetProperty("directory", out _));
         Assert.False(root.GetProperty("target").GetProperty("subtitles").TryGetProperty("languages", out _));
         Assert.DoesNotContain("ffmpeg", body!, StringComparison.OrdinalIgnoreCase);

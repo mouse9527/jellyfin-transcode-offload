@@ -484,6 +484,7 @@
               "uri": {"$ref": "#/components/schemas/ResourceUri"},
               "name": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^/\\u0000]+$", "description": "原片文件名（uri 方式下给，用来从外挂字幕文件名里取语言后缀）"},
               "size_bytes": {"type": "integer", "minimum": 0, "description": "可选；给了就要求和实际文件一致（防止原片在排队期间被替换）"},
+              "duration_s": {"type": "number", "minimum": 0, "description": "可选：原片时长（秒）。调度服务按 时长 × 目标音视频码率 估算成品大小，派单前查空间；不知道就不给（按 space.unknown_duration_s 估）。调度服务不转给 worker"},
               "external_subtitles": {
                 "type": "array",
                 "maxItems": 64,
