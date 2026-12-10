@@ -1,7 +1,15 @@
-"""假 ffprobe：文件内容以 FAKEPROBE: 开头时，把后面的 JSON 当作 ffprobe 输出打印。"""
+"""假 ffprobe：文件内容以 FAKEPROBE: 开头时，把后面的 JSON 当作 ffprobe 输出打印。
+--sleep-part N --marker F（放在 ffprobe 参数前面）：探测 .part（校验成品）时先把自己的 pid 写进 F，再睡 N 秒（模拟读大文件很慢）。"""
+import os
 import sys
+import time
 
 path = sys.argv[-1]
+if "--sleep-part" in sys.argv and path.endswith(".part"):
+    if "--marker" in sys.argv:
+        with open(sys.argv[sys.argv.index("--marker") + 1], "w") as f:
+            f.write(str(os.getpid()))
+    time.sleep(float(sys.argv[sys.argv.index("--sleep-part") + 1]))
 try:
     if path.startswith("http://") or path.startswith("https://"):
         import urllib.request

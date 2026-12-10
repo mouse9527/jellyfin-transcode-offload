@@ -355,6 +355,41 @@ class PostEncodeVerify(PushHarness):
         self.assertFalse([n for n in os.listdir(d) if n.endswith(".mp4") or n.endswith(".part")], os.listdir(d))
 
 
+    def slow_verify_probe(self):
+        """校验成品的 ffprobe 睡 60 秒（读大文件很慢）；返回它写 pid 的标记文件。"""
+        marker = os.path.join(self.env.tmp, "probe.pid")
+        self.worker.cfg["ffprobe"] = list(self.worker.cfg["ffprobe"]) + ["--sleep-part", "60", "--marker", marker]
+        self.env.set_ctl(slow_seconds=0.5)
+        self.fresh()
+        _, _, req = self.submit(slow=True)
+        deadline = time.time() + 20
+        while not os.path.exists(marker) or not open(marker).read():
+            self.assertLess(time.time(), deadline, "校验成品的 ffprobe 没起来")
+            time.sleep(0.05)
+        return req, int(open(marker).read())
+
+    def assert_probe_aborted(self, req, pid, code, t0):
+        job = self.wait(req["id"], timeout=10)
+        self.assertLess(time.time() - t0, 10, "ffprobe 还没返回（要睡 60 秒）就该中止")
+        self.assertEqual((job["state"], job["error"]["code"], job["error"]["retryable"]), ("failed", code, True), job)
+        with self.assertRaises(ProcessLookupError):         # ffprobe 已被杀掉并回收
+            os.kill(pid, 0)
+        d = self.dir_of(req)
+        self.assertFalse([n for n in os.listdir(d) if n.endswith(".mp4") or n.endswith(".part")], os.listdir(d))
+
+    def test_battery_low_while_verify_probe_running(self):
+        req, pid = self.slow_verify_probe()
+        t0 = time.time()
+        self.fresh(level=30)                                # ffprobe 还在跑：电量到下限
+        self.assert_probe_aborted(req, pid, "battery_low", t0)
+
+    def test_stale_while_verify_probe_running(self):
+        req, pid = self.slow_verify_probe()
+        t0 = time.time()
+        self.worker.clock = lambda: time.monotonic() + 1000  # ffprobe 还在跑：读数过了截止点
+        self.assert_probe_aborted(req, pid, "device_stale", t0)
+
+
 class PostEncodeUpload(unittest.TestCase):
     """上传阶段（算哈希、传成品）也守住读数过期和电量下限：中止后不再往存储写（存储端丢掉没传完的临时文件）。"""
 

@@ -1240,16 +1240,34 @@ class Worker:
                 self.parts[job_id].append(path)
             self._save()
 
-    def _probe(self, path):
+    def _probe(self, path, guard=None, timeout=600.0):
+        """跑 ffprobe。guard：等结果期间每 thermal.poll_s 调一次（校验成品时传 _guard：读数过期、电量到下限、人工取消
+        都能在 ffprobe 还没返回时就中止），它抛异常就杀掉 ffprobe 再往外抛。"""
         argv = list(self.cfg["ffprobe"]) + ["-v", "error", "-show_format", "-show_streams", "-of", "json", path]
         try:
-            p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600, check=False)
-        except (OSError, subprocess.TimeoutExpired) as e:
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as e:
             raise JobFailure("ffmpeg_failed", "ffprobe 跑不起来：%r" % e, True)
-        if p.returncode != 0:
+        deadline = time.time() + timeout
+        step = float(self.cfg["thermal"]["poll_s"]) if guard else timeout
+        try:
+            while True:
+                try:
+                    out, _ = proc.communicate(timeout=max(0.01, min(step, deadline - time.time())))
+                    break
+                except subprocess.TimeoutExpired:
+                    if guard:
+                        guard()
+                    if time.time() >= deadline:
+                        raise JobFailure("ffmpeg_failed", "ffprobe %d 秒没有返回" % int(timeout), True)
+        except BaseException:
+            proc.kill()
+            proc.communicate()
+            raise
+        if proc.returncode != 0:
             return None
         try:
-            return json.loads(p.stdout.decode("utf-8", "replace"))
+            return json.loads(out.decode("utf-8", "replace"))
         except json.JSONDecodeError:
             return None
 
@@ -1331,7 +1349,7 @@ class Worker:
             # ---- 本地校验（之后的阶段也要守住读数过期和电量下限，见 _guard）
             self._set_phase(job, "verifying", "verifying")
             self._guard(job["id"], force=True)
-            out_probe = self._probe(part)
+            out_probe = self._probe(part, guard=lambda: self._guard(job["id"]))
             if out_probe is None:
                 raise JobFailure("verify_failed", "ffprobe 读不了成品", True)
             summary = summarize(out_probe, os.path.getsize(part))

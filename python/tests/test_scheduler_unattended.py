@@ -315,6 +315,28 @@ class Space(unittest.TestCase):
     def test_off_by_default(self):
         self.assertEqual(tow_scheduler.DEFAULT_CONFIG["space"]["min_free_bytes"], 0)
 
+    def test_same_id_retry_with_or_without_duration_is_same_job(self):
+        # 片长只是估空间的提示，不参与「同一个 id 是不是同一份请求」的比较（审查：升级插件后重交不能 409）
+        self.free[0] = 0                                    # 都留在队里，状态好判断
+        call = self.env.client.call
+        self.assertEqual(call("POST", "/v1/jobs", self.req("h-1"))[0], 202)                  # 旧版插件：没有片长
+        status, job = call("POST", "/v1/jobs", self.req("h-1", duration=7200))               # 升级后带片长重交
+        self.assertEqual((status, job["id"], job["state"]), (200, "h-1", "queued"), job)
+        self.assertNotIn("duration_s", job["request"]["source"], "库里留第一次交的那份")
+        self.assertEqual(call("POST", "/v1/jobs", self.req("h-2", duration=7200))[0], 202)  # 反过来：先带后不带
+        self.assertEqual(call("POST", "/v1/jobs", self.req("h-2"))[0], 200)
+        self.assertEqual(call("POST", "/v1/jobs", self.req("h-2", duration=60))[0], 200)
+        changed = self.req("h-2", duration=7200)
+        changed["target"]["video"]["bitrate_kbps"] = 20000                                   # 别的字段不同：仍是 409
+        status, err = call("POST", "/v1/jobs", changed)
+        self.assertEqual((status, err["error"]["code"]), (409, "id_conflict"))
+        self.assertEqual(self.env.fakes["phone-a"].submits, [])
+
+    def test_without_hints_does_not_touch_input(self):
+        r = self.req("h-3", duration=5)
+        self.assertNotIn("duration_s", tow_scheduler.without_hints(r)["source"])
+        self.assertEqual(r["source"]["duration_s"], 5)
+
 
 # ---------------------------------------------------------------- C1 读数转发
 

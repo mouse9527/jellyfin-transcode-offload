@@ -239,6 +239,19 @@ def estimate_output(req, space_cfg):
     return tow_api.estimate_output_bytes(req["target"], duration)
 
 
+def without_hints(req):
+    """去掉只是提示、不决定「是不是同一个任务」的字段：source.duration_s（只用来估空间）。"""
+    req = copy.deepcopy(req)
+    req.get("source", {}).pop("duration_s", None)
+    return req
+
+
+def same_job(stored, request):
+    """同一个 id 重交是不是同一份请求：比较时不看 source.duration_s。旧版插件交过、没收到应答，升级后带上片长重交，
+    或者反过来，都算同一份（回 200 取回已有任务，不回 409）；库里留第一次交的那份。"""
+    return tow_api.same_request(without_hints(stored), without_hints(request))
+
+
 def fetch_json(url, timeout):
     """GET 一个 JSON（phone-metrics 不要令牌）。网络错误抛 OSError，内容不是 JSON 抛 ValueError。"""
     import urllib.request
@@ -582,7 +595,7 @@ class Scheduler:
         rows = self.store.q("SELECT * FROM jobs WHERE id=?", (request["id"],))
         if rows:
             # 同一份请求重交只是取回已有任务，drain 时也照常回 200
-            if tow_api.same_request(json.loads(rows[0]["request"]), request):
+            if same_job(json.loads(rows[0]["request"]), request):
                 return 200, self._job_out(rows[0])
             raise tow_api.ApiError(409, "id_conflict", "id 已被另一份请求占用")
         if self.store.q("SELECT 1 FROM fenced WHERE id=?", (request["id"],)):

@@ -41,6 +41,10 @@ for op in json.loads(sys.argv[3]):
         s.tick()
     elif op[0] == "get":
         out["get"][op[1]] = s.get_job(op[1])
+    elif op[0] == "validate":                    # 旧版 HTTP 入口在 submit 之前做的 schema 校验（不过就回 400，不入库）
+        import tow_api as ta
+        assert ta.__file__.startswith(legacy), ta.__file__
+        out.setdefault("validate", []).append(ta.Schema().validate(op[1], "JobRequest"))
 s.store.db.close()
 print(json.dumps(out))
 """
@@ -116,6 +120,26 @@ class LegacyCompat(unittest.TestCase):
             s.dispatch(time.time())
             self.assertEqual(s.get_job("old-1")["state"], "running")
             self.assertEqual(len(self.fake.submits), 1)
+        finally:
+            s.store.db.close()
+
+
+    def test_legacy_rejects_duration_hint_then_accepts_same_id_without_it(self):     # 回退调度、插件仍是 0.2.0.0
+        # 旧版 schema 不认识 source.duration_s：校验不过（HTTP 400，不入库）。0.2.0.0 插件收到 400 就去掉片长、
+        # 用同一个 id 再交一次（HttpTranscodeServiceTests.SubmitRetriesWithoutDurationOn400）；旧版照常接
+        with_hint = sf.request("rb-1", name="Rb (2020)")
+        with_hint["source"]["duration_s"] = 7200.0
+        plain = sf.request("rb-1", name="Rb (2020)")
+        out = self.legacy([["validate", with_hint], ["validate", plain], ["submit", plain], ["get", "rb-1"]], paused=True)
+        self.assertEqual(len(out["validate"][0]), 1, out["validate"])
+        self.assertIn("duration_s", out["validate"][0][0])
+        self.assertEqual(out["validate"][1], [])
+        self.assertEqual(out["submit"], [202])
+        self.assertEqual(out["get"]["rb-1"]["state"], "queued")
+        # 再升回新版：插件带片长重交同一个 id，算同一份请求
+        s = tow_scheduler.Scheduler(tow_scheduler.merge(tow_scheduler.DEFAULT_CONFIG, self.cfg(paused=True)))
+        try:
+            self.assertEqual(s.submit(with_hint)[0], 200)
         finally:
             s.store.db.close()
 
