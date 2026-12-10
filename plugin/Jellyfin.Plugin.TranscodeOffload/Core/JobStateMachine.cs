@@ -30,7 +30,7 @@ public static class JobStateMachine
     public const string SourceDefaultHint =
         "Jellyfin 按文件名归组，主版本是原片，默认会播原片（原片文件名和文件夹名相同，或原片名里的分辨率比成品高）。"
         + "插件改不了这个顺序：把原片改名成「<文件夹名> - 原片」这类不带 1080p / 2160p 等分辨率字样的名字后重新扫库，"
-        + "成品（名字带 1080p）就排第一；插件会按大小找回改名后的原片，复查通过后完成";
+        + "成品（名字带 1080p）就排第一；插件会按文件身份（inode）找回改名后的原片（只在同一目录里改名才认得出，移到别处或复制的不认），复查通过后完成";
 
     public static void ApplyRemote(LedgerEntry e, RemoteJob remote, DateTime now, int maxAttempts)
     {

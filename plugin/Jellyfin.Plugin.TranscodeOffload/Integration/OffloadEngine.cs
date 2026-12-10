@@ -236,6 +236,7 @@ public sealed class OffloadEngine : IDisposable
             UpdatedUtc = now,
             Priority = item.DateCreated > now.AddDays(-rules.NewItemDays) ? rules.NewItemPriority : 0,
             SourceSize = facts.SizeBytes,
+            SourceFileId = FileIdentity.Read(path),
             SourceDurationSeconds = facts.DurationSeconds,
             Hits = verdict.Hits.ToList(),
             Target = plan.Target!,
@@ -445,15 +446,27 @@ public sealed class OffloadEngine : IDisposable
     // ------------------------------------------------------------------ 原片改名：按新路径找回原片
 
     /// <summary>
-    /// 原片还在台账记的路径就什么都不做；不在了（比如为了默认播成品人工给原片改了名），按大小在原目录里找回，
-    /// 找到恰好一个就把台账改到新路径。返回 true = 台账路径上现在有原片。认不出（多个同样大小的）打 source_ambiguous 标记。
+    /// 原片还在台账记的路径就什么都不做（台账没记文件身份的补记上）；不在了（比如为了默认播成品人工给原片改了名），
+    /// 在原目录里找文件身份（设备号 + inode）和大小都相同的视频，找到恰好一个就把台账改到新路径。返回 true = 台账路径上现在有原片。认不出（同一文件的多个硬链接）打 source_ambiguous 标记。
     /// 调用方持有 _gate。
     /// </summary>
     private bool EnsureSource(LedgerEntry e, DateTime now)
     {
         if (File.Exists(e.SourcePath))
         {
+            // 早先建的台账没记身份：原片还在原路径时补记（之后改名才认得出）
+            if (string.IsNullOrEmpty(e.SourceFileId) && FileIdentity.Read(e.SourcePath) is { } id)
+            {
+                e.SourceFileId = id;
+                Ledger.Save();
+            }
+
             return true;
+        }
+
+        if (string.IsNullOrEmpty(e.SourceFileId) || e.SourceSize is null)
+        {
+            return false; // 没有身份可比对：不猜
         }
 
         var dir = Path.GetDirectoryName(e.SourcePath);
@@ -462,9 +475,11 @@ public sealed class OffloadEngine : IDisposable
             return false;
         }
 
+        // 只给大小相同的视频取身份（statx 一次一个文件）
         var candidates = new DirectoryInfo(dir).EnumerateFiles()
-            .Where(f => SourceRelocator.IsVideo(f.Name))
-            .Select(f => new SourceCandidate { Path = Path.Combine(dir, f.Name), SizeBytes = f.Length })
+            .Where(f => SourceRelocator.IsVideo(f.Name) && f.Length == e.SourceSize)
+            .Select(f => Path.Combine(dir, f.Name))
+            .Select(p => new SourceCandidate { Path = p, SizeBytes = e.SourceSize.Value, FileId = FileIdentity.Read(p) })
             .ToList();
         var taken = new HashSet<string>(StringComparer.Ordinal);
         foreach (var other in Ledger.Entries().Where(x => !ReferenceEquals(x, e)))

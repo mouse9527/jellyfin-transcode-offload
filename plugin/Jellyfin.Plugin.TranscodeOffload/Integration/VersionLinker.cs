@@ -88,13 +88,20 @@ public sealed class VersionLinker
         var alternate = outputPrimary ? src : outp;
 
         // 原片改名后 Jellyfin 给新路径建了新条目，旧条目连同旧链接一起没了：旧链接改到成品上的引用还在成品上，
-        // 记进新日志（视为已改），撤销时还给改名后的原片
-        var inherited = entry.Link is { Step: LinkJournal.Done } old
+        // 记进新日志（视为已改；改前的样子里旧原片 id 换成改名后的原片），撤销时同样要现状和改完的样子一致才还给改名后的原片
+        var inherited = new List<RefChange>();
+        if (entry.Link is { Step: LinkJournal.Done } old
             && old.PrimaryId.Equals(primary.Id)
             && !old.AlternateId.Equals(alternate.Id)
-            && _library.GetItemById(old.AlternateId) is null
-                ? old.Refs.Select(r => { r.Applied = true; return r; }).ToList()
-                : new List<RefChange>();
+            && _library.GetItemById(old.AlternateId) is null)
+        {
+            foreach (var r in old.Refs)
+            {
+                r.Applied = true;
+                r.Before = r.Before.Select(g => g == old.AlternateId ? alternate.Id : g).ToList();
+                inherited.Add(r);
+            }
+        }
 
         var now = DateTime.UtcNow;
         var journal = new LinkJournal
@@ -144,23 +151,32 @@ public sealed class VersionLinker
         var primary = _library.GetItemById(j.PrimaryId) as Video;
         var alternate = _library.GetItemById(j.AlternateId) as Video;
 
-        // 只还原日志里记下的父条目（本次链接改过或准备改的），按现状补足数量；成品上别的引用不动
+        // 只还原日志里记下的父条目，而且只在现状和我们改完时记下的样子逐项一致时还原（能确认改的就是那几条）；
+        // 之后被人动过的列表不碰，记为需人工核对（核对接口报 needs_manual_check）。成品上别的引用一律不动
         if (alternate is not null)
         {
             foreach (var c in j.Refs)
             {
                 if (ParentOf(c.ParentId) is not { } parent)
                 {
-                    _logger.LogWarning("撤销链接时找不到播放列表 / 合集 {Name}（{Id}），跳过", c.ParentName, c.ParentId);
+                    c.NeedsManualCheck = true;
+                    _logger.LogWarning("撤销链接时找不到播放列表 / 合集 {Name}（{Id}），需人工核对", c.ParentName, c.ParentId);
                     continue;
                 }
 
-                var restored = RefEdits.Restore(parent.LinkedChildren, ManualId, WithId, NewManual, c, j.PrimaryId, j.AlternateId);
-                if (restored is not null)
+                var (outcome, restored) = RefEdits.Restore(parent.LinkedChildren, ManualId, WithId, NewManual, c, j.AlternateId);
+                c.NeedsManualCheck = outcome == RefRestore.NeedsManualCheck;
+                if (outcome == RefRestore.Restored && restored is not null)
                 {
                     parent.LinkedChildren = restored.ToArray();
                     await parent.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
                 }
+                else if (c.NeedsManualCheck)
+                {
+                    _logger.LogWarning("播放列表 / 合集 {Name} 在链接后被改动过，认不出插件改的引用，保留现状、需人工核对", c.ParentName);
+                }
+
+                save();
             }
         }
 
@@ -250,7 +266,8 @@ public sealed class VersionLinker
         await alternate.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
         Mark(j, LinkJournal.AlternateSaved, save);
 
-        // 4. 播放列表 / 合集里对备用版本的引用改到主版本：先把每个父条目要改的位置记进日志落盘，再逐个改、改完一个记一个
+        // 4. 播放列表 / 合集里对备用版本的引用改到主版本：每个父条目先把改前、改后的完整样子记进日志落盘，再改，改完再记一次
+        Mark(j, LinkJournal.RefsPlanned, save);
         foreach (var parentId in _linkedChildren.GetManualLinkedParentIds(alternate.Id))
         {
             if (_library.GetItemById(parentId) is not Folder)
@@ -261,19 +278,16 @@ public sealed class VersionLinker
 
             var parent = ParentOf(parentId)
                 ?? throw new InvalidOperationException("播放列表 / 合集 " + parentId.ToString("N") + " 读不全子项，不改引用");
-            if (RefEdits.Plan(parent.Id, parent.Name ?? string.Empty, parent.LinkedChildren, ManualId, alternate.Id, primary.Id) is { } c)
+            var snapshot = parent.LinkedChildren;
+            if (RefEdits.Plan(parent.Id, parent.Name ?? string.Empty, snapshot, ManualId, alternate.Id, primary.Id) is not { } c)
             {
-                j.Refs.Add(c);
+                continue;
             }
-        }
 
-        Mark(j, LinkJournal.RefsPlanned, save);
+            j.Refs.Add(c);
+            Mark(j, LinkJournal.RefsPlanned, save); // 先落日志
 
-        foreach (var c in j.Refs.Where(r => !r.Applied).ToList())
-        {
-            var parent = ParentOf(c.ParentId)
-                ?? throw new InvalidOperationException("播放列表 / 合集 " + c.ParentId.ToString("N") + " 不见了");
-            parent.LinkedChildren = RefEdits.Forward(parent.LinkedChildren, ManualId, WithId, c, alternate.Id, primary.Id).ToArray();
+            parent.LinkedChildren = RefEdits.Forward(snapshot, ManualId, WithId, c, alternate.Id, primary.Id).ToArray();
             await parent.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
             c.Applied = true;
             Mark(j, LinkJournal.RefsPlanned, save);

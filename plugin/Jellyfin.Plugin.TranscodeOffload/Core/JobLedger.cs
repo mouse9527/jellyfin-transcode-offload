@@ -62,6 +62,8 @@ public sealed class LedgerEntry
     public LinkJournal? Link { get; set; }
     public int Priority { get; set; }
     public long? SourceSize { get; set; }
+    /// <summary>原片的文件身份（设备号 + inode），原片改名后用来确认找回的是同一个文件。</summary>
+    public string? SourceFileId { get; set; }
     public double? SourceDurationSeconds { get; set; }
     public List<string> Hits { get; set; } = new();
     public List<string> Notes { get; set; } = new();
