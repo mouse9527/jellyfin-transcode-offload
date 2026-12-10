@@ -1,0 +1,41 @@
+{
+  "id": "jf-3f2a9c41d07be815-1",
+  "state": "succeeded",
+  "request": {
+    "id": "jf-3f2a9c41d07be815-1",
+    "source": {"path": "/media/videostation/Movie/流浪地球2 (2023)/流浪地球2 (2023) - 2160p HEVC DV.mkv"},
+    "output": {"basename": "流浪地球2 (2023) - 2160p HEVC HDR10"},
+    "target": {
+      "container": "mp4",
+      "video": {"codec": "hevc", "profile": "main10", "level": "5.1", "max_width": 3840, "max_height": 2160,
+                "dynamic_range": "hdr10", "rate_control": "cbr", "bitrate_kbps": 35000},
+      "audio": {"codec": "aac", "channels": 6, "bitrate_kbps": 384},
+      "subtitles": {"mode": "sidecar_text"}
+    }
+  },
+  "created_at": "2026-12-10T03:00:00Z",
+  "updated_at": "2026-12-10T04:41:12Z",
+  "started_at": "2026-12-10T03:00:05Z",
+  "finished_at": "2026-12-10T04:41:12Z",
+  "attempts": 1,
+  "assigned_to": "mouse-mi-14",
+  "progress": {"percent": 100, "speed": 1.72, "out_time_s": 10380.2, "eta_s": 0},
+  "error": null,
+  "result": {
+    "path": "/media/videostation/Movie/流浪地球2 (2023)/流浪地球2 (2023) - 2160p HEVC HDR10.mp4",
+    "size_bytes": 45912345678,
+    "sidecars": [
+      {"path": "/media/videostation/Movie/流浪地球2 (2023)/流浪地球2 (2023) - 2160p HEVC HDR10.chi.srt",
+       "language": "chi", "format": "srt", "origin": "embedded"}
+    ],
+    "skipped_subtitles": [{"codec": "hdmv_pgs_subtitle", "language": "eng", "reason": "graphic_no_ocr"}],
+    "probe": {
+      "container": "mov,mp4,m4a,3gp,3g2,mj2",
+      "duration_s": 10380.2,
+      "size_bytes": 45912345678,
+      "video": {"codec": "hevc", "profile": "Main 10", "level": "5.1", "width": 3840, "height": 1816,
+                "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084", "hdr10": true, "bitrate_kbps": 35012},
+      "audio": [{"codec": "aac", "channels": 6, "language": "chi"}]
+    }
+  }
+}

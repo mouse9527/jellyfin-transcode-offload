@@ -1,0 +1,210 @@
+"""接口 v1 的契约测试：任何实现（假后端、手机 worker、调度服务）都跑同一套。
+
+用法：写一个 unittest.TestCase 子类，同时继承 ContractSuite，在 setUp 里起好服务并设置
+    self.base_url、self.token
+再实现
+    make_request(job_id, slow=False) -> dict   对这个实现合法的请求；slow=True 时任务要跑得足够久，能被取消
+可选覆盖
+    happy_timeout（秒）、beyond_caps(request)（把请求改成 schema 合法但超出能力）
+"""
+
+import copy
+import json
+import time
+import urllib.request
+import uuid
+
+import tow_api
+
+
+class ContractSuite:
+    happy_timeout = 30.0
+    schema = None
+
+    # ------------------------------------------------------------ 工具
+
+    @classmethod
+    def _schema(cls):
+        if ContractSuite.schema is None:
+            ContractSuite.schema = tow_api.Schema()
+        return ContractSuite.schema
+
+    def client(self, token=None):
+        return tow_api.Client(self.base_url, self.token if token is None else token, timeout=10)
+
+    def new_id(self, tag="c"):
+        return "%s-%s" % (tag, uuid.uuid4().hex[:12])
+
+    def assertSchema(self, value, name):
+        errs = self._schema().validate(value, name)
+        self.assertEqual(errs, [], "%s 不符合 schema：%s\n%s" % (name, errs, json.dumps(value, ensure_ascii=False)[:2000]))
+
+    def assertError(self, status, body, want_status, want_code=None):
+        self.assertEqual(status, want_status, body)
+        self.assertSchema(body, "Error")
+        if want_code:
+            self.assertEqual(body["error"]["code"], want_code, body)
+
+    def wait_state(self, job_id, states, timeout=None):
+        deadline = time.time() + (timeout or self.happy_timeout)
+        last = None
+        while time.time() < deadline:
+            status, last = self.client().call("GET", "/v1/jobs/" + job_id)
+            self.assertEqual(status, 200, last)
+            if last["state"] in states:
+                return last
+            time.sleep(0.1)
+        self.fail("任务 %s 在 %ss 内没有到 %s，最后状态 %s" % (job_id, timeout or self.happy_timeout, states, last and last["state"]))
+
+    def beyond_caps(self, req):
+        req["target"]["video"]["level"] = "6.2"
+        return req
+
+    # ------------------------------------------------------------ 鉴权
+
+    def test_auth_required_everywhere(self):
+        req = self.make_request(self.new_id())
+        for token in ("", "wrong-token"):
+            c = self.client(token=token) if token else None
+            for method, path, body in (("GET", "/v1/capabilities", None),
+                                       ("POST", "/v1/jobs", req),
+                                       ("GET", "/v1/jobs/x1", None),
+                                       ("DELETE", "/v1/jobs/x1", None)):
+                if c is None:
+                    status, data = _call_without_auth(self.base_url, method, path, body)
+                else:
+                    status, data = c.call(method, path, body)
+                self.assertError(status, data, 401, "unauthorized")
+        # 未授权的提交不能留下任务
+        status, data = self.client().call("GET", "/v1/jobs/" + req["id"])
+        self.assertError(status, data, 404, "not_found")
+
+    # ------------------------------------------------------------ 能力
+
+    def test_capabilities_schema(self):
+        status, caps = self.client().call("GET", "/v1/capabilities")
+        self.assertEqual(status, 200, caps)
+        self.assertSchema(caps, "Capabilities")
+        self.assertEqual(caps["api_version"], "1")
+
+    # ------------------------------------------------------------ 提交与幂等
+
+    def test_submit_then_get(self):
+        req = self.make_request(self.new_id())
+        status, job = self.client().call("POST", "/v1/jobs", req)
+        self.assertEqual(status, 202, job)
+        self.assertSchema(job, "Job")
+        self.assertEqual(job["id"], req["id"])
+        self.assertTrue(tow_api.same_request(job["request"], req), "Job.request 要原样回显请求")
+        status, got = self.client().call("GET", "/v1/jobs/" + req["id"])
+        self.assertEqual(status, 200, got)
+        self.assertSchema(got, "Job")
+        self.assertEqual(got["id"], req["id"])
+
+    def test_submit_is_idempotent(self):
+        req = self.make_request(self.new_id())
+        s1, j1 = self.client().call("POST", "/v1/jobs", req)
+        self.assertEqual(s1, 202, j1)
+        s2, j2 = self.client().call("POST", "/v1/jobs", copy.deepcopy(req))
+        self.assertEqual(s2, 200, j2)
+        self.assertSchema(j2, "Job")
+        self.assertEqual(j2["id"], j1["id"])
+        self.assertEqual(j2["created_at"], j1["created_at"])
+
+    def test_same_id_different_request_conflicts(self):
+        req = self.make_request(self.new_id())
+        s1, j1 = self.client().call("POST", "/v1/jobs", req)
+        self.assertEqual(s1, 202, j1)
+        other = copy.deepcopy(req)
+        other["target"]["video"]["bitrate_kbps"] = req["target"]["video"]["bitrate_kbps"] - 1
+        s2, body = self.client().call("POST", "/v1/jobs", other)
+        self.assertError(s2, body, 409, "id_conflict")
+
+    # ------------------------------------------------------------ 拒绝不合法的请求
+
+    def test_rejects_ffmpeg_arguments(self):
+        req = self.make_request(self.new_id())
+        req["target"]["video"]["ffmpeg_args"] = ["-c:v", "libx265"]
+        status, body = self.client().call("POST", "/v1/jobs", req)
+        self.assertError(status, body, 400, "bad_request")
+        req = self.make_request(self.new_id())
+        req["ffmpeg"] = "-vf scale=1:1"
+        status, body = self.client().call("POST", "/v1/jobs", req)
+        self.assertError(status, body, 400, "bad_request")
+
+    def test_rejects_invalid_requests(self):
+        bad = []
+        r = self.make_request(self.new_id()); del r["target"]; bad.append(r)
+        r = self.make_request(self.new_id()); r["source"]["path"] = "relative/x.mkv"; bad.append(r)
+        r = self.make_request(self.new_id()); r["output"]["basename"] = "../escape"; bad.append(r)
+        r = self.make_request(self.new_id()); r["target"]["video"]["codec"] = "av1"; bad.append(r)
+        r = self.make_request(self.new_id()); r["target"]["video"]["bitrate_kbps"] = "35M"; bad.append(r)
+        r = self.make_request(self.new_id()); r["id"] = "-bad id"; bad.append(r)
+        for req in bad:
+            status, body = self.client().call("POST", "/v1/jobs", req)
+            self.assertError(status, body, 400, "bad_request")
+
+    def test_rejects_malformed_json(self):
+        status, body = _raw(self.base_url, "POST", "/v1/jobs", b"{not json", self.token)
+        self.assertError(status, body, 400, "bad_request")
+
+    def test_target_beyond_capabilities(self):
+        req = self.beyond_caps(self.make_request(self.new_id()))
+        self.assertSchema(req, "JobRequest")
+        status, body = self.client().call("POST", "/v1/jobs", req)
+        self.assertError(status, body, 422, "unsupported_target")
+
+    # ------------------------------------------------------------ 查询 / 取消不存在的任务
+
+    def test_unknown_job(self):
+        for method in ("GET", "DELETE"):
+            status, body = self.client().call(method, "/v1/jobs/no-such-job-" + uuid.uuid4().hex[:6])
+            self.assertError(status, body, 404, "not_found")
+
+    # ------------------------------------------------------------ 跑完 / 取消
+
+    def test_job_runs_to_success(self):
+        req = self.make_request(self.new_id())
+        status, job = self.client().call("POST", "/v1/jobs", req)
+        self.assertEqual(status, 202, job)
+        done = self.wait_state(req["id"], tow_api.TERMINAL_STATES)
+        self.assertSchema(done, "Job")
+        self.assertEqual(done["state"], "succeeded", done)
+        self.assertIsNone(done["error"])
+        result = done["result"]
+        self.assertIsNotNone(result)
+        self.assertTrue(result["path"].endswith("/" + req["output"]["basename"] + ".mp4"), result["path"])
+        self.assertIsNotNone(done["finished_at"])
+
+    def test_cancel(self):
+        req = self.make_request(self.new_id(), slow=True)
+        status, job = self.client().call("POST", "/v1/jobs", req)
+        self.assertEqual(status, 202, job)
+        status, cancelled = self.client().call("DELETE", "/v1/jobs/" + req["id"])
+        self.assertEqual(status, 200, cancelled)
+        self.assertSchema(cancelled, "Job")
+        final = self.wait_state(req["id"], tow_api.TERMINAL_STATES)
+        self.assertEqual(final["state"], "cancelled", final)
+        # 取消是幂等的
+        status, again = self.client().call("DELETE", "/v1/jobs/" + req["id"])
+        self.assertEqual(status, 200, again)
+        self.assertEqual(again["state"], "cancelled")
+
+
+def _raw(base_url, method, path, data, token=None):
+    req = urllib.request.Request(base_url.rstrip("/") + path, data=data, method=method)
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    import urllib.error
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode("utf-8"))
+
+
+def _call_without_auth(base_url, method, path, body):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    return _raw(base_url, method, path, data, None)
