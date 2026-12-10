@@ -14,8 +14,9 @@
                     <h2 class="sectionTitle">离线转码队列</h2>
                     <a is="emby-linkbutton" class="raised button-alt" href="#" id="lnkSettings" style="margin-left:1.5em;"><span>&laquo; 设置</span></a>
                 </div>
-                <p class="fieldDescription" id="summary">读取中…</p>
                 <p class="fieldDescription" id="service"></p>
+                <div id="workers"></div>
+                <p class="fieldDescription" id="summary">读取中…</p>
                 <div class="flex align-items-center" style="gap:0.6em;flex-wrap:wrap;margin:0.5em 0;">
                     <button is="emby-button" type="button" id="btnSweep" class="raised"><span>现在扫描</span></button>
                     <button is="emby-button" type="button" id="btnRefresh" class="raised button-alt"><span>刷新</span></button>
@@ -42,6 +43,11 @@
         var timer = null;
         var STATE = { Submitted: '已提交', Verifying: '校验中', AwaitingLink: '等挂版本', RetryWait: '等重试', Done: '完成', Failed: '失败', Cancelled: '已取消' };
         var REMOTE = { queued: '排队', running: '转码中', verifying: '服务端校验' };
+        // 调度服务的原因码（health_reasons、挂起原因、中止原因）；冒号后面是细节，例如 battery_low:55%
+        var REASON = {
+            battery_low: '电量低', unplugged: '没插电', device_unknown: '读不到设备状态', device_stale: '设备状态过期',
+            thermal: '过热', busy: '在忙', unhealthy: '不健康', draining: '暂停接单', worker_lost: '手机失联', preempted: '被抢占'
+        };
 
         function api(method, path) {
             return ApiClient.ajax({ type: method, url: ApiClient.getUrl('TranscodeOffload/' + path), dataType: method === 'GET' ? 'json' : undefined });
@@ -57,10 +63,61 @@
             return isNaN(d) ? '' : d.toLocaleString();
         }
 
+        function ago(t) {
+            if (!t) { return ''; }
+            var d = new Date(t);
+            if (isNaN(d)) { return ''; }
+            var s = Math.max(0, Math.round((Date.now() - d.getTime()) / 1000));
+            return s < 60 ? s + ' 秒前' : (s < 3600 ? Math.round(s / 60) + ' 分钟前' : Math.round(s / 3600) + ' 小时前');
+        }
+
+        function reason(r) {
+            if (r == null || r === '') { return ''; }
+            var code = String(r).split(':')[0];
+            return REASON[code] ? REASON[code] + '（' + r + '）' : String(r);
+        }
+
+        // 每台手机一行：在线、最后上报、电量、电池温度、插电、不接单的原因。device 和其中每项都可能是 null
+        // plugged 是供电来源数组：含 ac 或 usb 才算插电（无线充不算）；空数组 = 没插电；null = 不知道
+        function pluggedText(p) {
+            if (!Array.isArray(p)) { return '插电未知'; }
+            if (p.indexOf('ac') >= 0 || p.indexOf('usb') >= 0) { return '插电（' + p.join('/') + '）'; }
+            return p.length ? '只有 ' + p.join('/') + '（不算插电）' : '没插电';
+        }
+
+        function workerLine(x) {
+            var parts = [x.healthy ? '在线' : '不在线'];
+            if (x.last_seen_at) { parts.push('最后上报 ' + when(x.last_seen_at) + (ago(x.last_seen_at) ? '（' + ago(x.last_seen_at) + '）' : '')); }
+            else { parts.push('没有上报过'); }
+            var d = x.device;
+            if (d) {
+                parts.push('电量 ' + (typeof d.battery_level === 'number' ? d.battery_level + '%' : '未知'));
+                parts.push('电池 ' + (typeof d.battery_temp_c === 'number' ? d.battery_temp_c.toFixed(1) + '℃' : '未知'));
+                parts.push(pluggedText(d.plugged));
+                if (typeof d.cpu_temp_c === 'number') { parts.push('CPU ' + d.cpu_temp_c.toFixed(0) + '℃'); }
+                if (d.throttle && d.throttle !== 'none') { parts.push(d.throttle === 'paused' ? '温控暂停' : '温控降速'); }
+            } else {
+                parts.push('没有设备状态');
+            }
+            parts.push(x.accepting ? '接单' : '不接单');
+            if (x.job_id) { parts.push('在转 ' + x.job_id); }
+            var reasons = (x.health_reasons || []).map(reason).filter(function (r) { return r; });
+            return '<div class="fieldDescription"><b>' + esc(x.name) + '</b> · ' + esc(parts.join('，'))
+                + (reasons.length ? ' · <span style="color:#e0a030">' + esc(reasons.join('、')) + '</span>' : '') + '</div>';
+        }
+
         function row(e, buttons) {
             var detail = STATE[e.State] || e.State;
             if (e.State === 'Submitted' && e.RemoteState) {
-                detail += ' · ' + (REMOTE[e.RemoteState] || e.RemoteState);
+                // 挂起的任务服务端仍是 queued，只多一个 hold
+                detail += ' · ' + (e.HoldReason != null || e.HoldSince || e.HoldStops != null ? '已挂起' : (REMOTE[e.RemoteState] || e.RemoteState));
+                if (e.HoldReason != null || e.HoldSince || e.HoldStops != null) {
+                    var h = [];
+                    if (e.HoldReason) { h.push('原因 ' + reason(e.HoldReason)); }
+                    if (e.HoldStops != null) { h.push('已中止 ' + e.HoldStops + ' 次'); }
+                    if (e.HoldSince) { h.push('自 ' + when(e.HoldSince) + ' 起'); }
+                    if (h.length) { detail += '（' + h.join('，') + '）'; }
+                }
                 if (e.Percent != null) { detail += ' ' + e.Percent.toFixed(1) + '%'; }
                 if (e.Speed != null) { detail += ' ' + e.Speed.toFixed(2) + '×'; }
                 if (e.EtaSeconds != null) { detail += ' 剩 ' + Math.round(e.EtaSeconds / 60) + ' 分'; }
@@ -69,6 +126,7 @@
                 if (e.Throttle === 'paused') { detail += ' · 温控暂停'; }
                 if (e.PausedSeconds) { detail += '（累计暂停 ' + Math.round(e.PausedSeconds / 60) + ' 分）'; }
                 if (e.AssignedTo) { detail += ' · ' + e.AssignedTo; }
+                if (e.LastAbortCode) { detail += ' · 上次中止：' + reason(e.LastAbortCode) + (e.LastAbortMessage ? ' ' + e.LastAbortMessage : ''); }
             }
             if (e.State === 'RetryWait' && e.WaitReason === 'service_draining') { detail += ' · 转码服务暂停接单（drain），不算失败'; }
             if (e.State === 'RetryWait' && e.NextActionUtc) { detail += ' · ' + when(e.NextActionUtc) + ' 重试'; }
@@ -104,22 +162,16 @@
                 page.querySelector('#summary').textContent = '读不到队列' + (e && e.status ? '（HTTP ' + e.status + '）' : '');
             });
             api('GET', 'Service').then(function (c) {
-                var w = (c.workers || []).map(function (x) {
-                    var s = x.name + (x.accepting ? '' : '（' + (x.health_reasons || []).join('、') + '）');
-                    var d = x.device;
-                    if (d) {
-                        var parts = [];
-                        if (d.battery_temp_c != null) { parts.push('电池 ' + d.battery_temp_c.toFixed(1) + '℃'); }
-                        if (d.cpu_temp_c != null) { parts.push('CPU ' + d.cpu_temp_c.toFixed(0) + '℃'); }
-                        if (d.battery_level != null) { parts.push('电量 ' + d.battery_level + '%' + (d.charging ? ' 充电中' : (d.charging === false ? ' 未充电' : ''))); }
-                        if (d.throttle && d.throttle !== 'none') { parts.push(d.throttle === 'paused' ? '温控暂停' : '温控降速'); }
-                        if (parts.length) { s += ' [' + parts.join('，') + ']'; }
-                    }
-                    return s;
-                });
-                page.querySelector('#service').textContent = '转码服务：' + (c.healthy ? '健康' : '不健康') + '，在转 ' + c.running + '，排队 ' + c.queued + (w.length ? '；' + w.join('，') : '');
+                var reasons = (c.health_reasons || []).map(reason).filter(function (r) { return r; });
+                page.querySelector('#service').textContent = '转码服务：' + (c.healthy ? '健康' : '不健康') + (c.accepting ? '，接单' : '，不接单')
+                    + '，在转 ' + c.running + '，排队 ' + c.queued + (reasons.length ? '（' + reasons.join('、') + '）' : '');
+                var workers = c.workers || [];
+                page.querySelector('#workers').innerHTML = workers.length
+                    ? workers.map(workerLine).join('')
+                    : '<p class="fieldDescription">转码服务没有报手机状态（不是调度服务，或还没有手机连上）</p>';
             }, function () {
                 page.querySelector('#service').textContent = '转码服务：连不上';
+                page.querySelector('#workers').innerHTML = '';
             });
         }
 
