@@ -5,11 +5,26 @@
   "token_env": "TOW_CALLER_TOKEN",
   "db": "/state/scheduler.sqlite3",
   "workers": [
-    {"name": "mouse-mi-14", "url": "http://192.168.10.225:8765", "token_env": "TOW_WORKER_TOKEN_MOUSE_MI_14", "enabled": true},
-    {"name": "sakura-mi-14", "url": "http://192.168.10.234:8765", "token_env": "TOW_WORKER_TOKEN_SAKURA_MI_14", "enabled": false}
+    {
+      "name": "mouse-mi-14",
+      "url": "http://192.168.10.225:8765",
+      "token_env": "TOW_WORKER_TOKEN_MOUSE_MI_14",
+      "enabled": true,
+      "storage": "http"
+    },
+    {
+      "name": "sakura-mi-14",
+      "url": "http://192.168.10.234:8765",
+      "token_env": "TOW_WORKER_TOKEN_SAKURA_MI_14",
+      "enabled": false,
+      "storage": "http"
+    }
   ],
   "path_map": [
-    {"caller": "/media/videostation", "worker": "/mnt/nas/VideoStation"}
+    {
+      "caller": "/media/videostation",
+      "worker": "/mnt/nas/VideoStation"
+    }
   ],
   "max_attempts": 3,
   "tick_s": 5,
@@ -17,5 +32,13 @@
   "lost_after_s": 900,
   "retry_backoff_s": 60,
   "dispatch_windows": [],
-  "paused": false
+  "paused": false,
+  "files": {
+    "enabled": true,
+    "listen": "0.0.0.0",
+    "port": 8081,
+    "base_url": "http://192.168.10.22:31081",
+    "space_margin_bytes": 2147483648
+  },
+  "local_path_map": []
 }

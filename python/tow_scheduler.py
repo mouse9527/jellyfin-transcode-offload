@@ -5,7 +5,12 @@
 - 健康检查：每 health_s 秒 GET /v1/capabilities；最后一次成功的能力声明存库，手机离线时也知道它能做什么；
 - 重试：worker 报可重试的失败就换另一台重试；ffmpeg / 校验失败计次数（max_attempts），过热、让位、失联、重启不计；
 - 单台离线降级：只剩一台时，被排除过的那台也可以接；两台都离线就排队等；
-- 路径映射：调用方路径 <-> worker 路径，按最长前缀（ConfigMap 里的 path_map，可按 worker 覆盖）；
+- 存储方式按 worker 配置（storage）：
+  - path：调用方路径 <-> worker 路径，按最长前缀映射（ConfigMap 里的 path_map，可按 worker 覆盖）；
+  - http：worker 不能挂 NAS（小米 14，M-728）。每次派发生成一次性授权，本服务自己的文件端口（files）提供原片 HTTP 源（Range），
+    接收成品上传并写进原片目录（tow_files 存储协议）；调用方路径 -> 本服务挂载路径用 local_path_map（空 = 同一路径）。
+    派发结束（成功、失败、取消、换机）就收回授权；成功时核对存储端确实收到了成品；
+- worker 的设备状态（温度、电量、充电、温控档位）和 ffmpeg 版本在 capabilities.workers[] 里转出；
 - 状态持久化在本地 SQLite（集群里是 local PV，不放 NAS）。
 
 用法：python tow_scheduler.py --config /etc/tow/scheduler.json
@@ -24,6 +29,7 @@ import threading
 import time
 
 import tow_api
+import tow_files
 
 DEFAULT_CONFIG = {
     "instance": "tow-scheduler",
@@ -43,7 +49,12 @@ DEFAULT_CONFIG = {
     "paused": False,
     "retain_days": 30,
     "http_timeout_s": 15.0,
+    # http 方式 worker 用：本服务的文件端口（原片 HTTP 源 + 成品上传）。base_url 是手机访问这个端口的地址
+    "files": {"enabled": False, "listen": "0.0.0.0", "port": 8081, "base_url": None, "space_margin_bytes": 2 * 1024 ** 3},
+    "local_path_map": [],
 }
+
+SIDECAR_EXTS = (".srt", ".ass", ".ssa", ".vtt")
 
 # 这些失败是环境原因，不算这部片的重试次数
 UNCOUNTED = {"thermal", "preempted", "worker_lost", "worker_restarted", "busy", "unhealthy", "output_busy", "no_space"}
@@ -84,6 +95,26 @@ def map_path(path, mapping, direction):
     if posixpath.normpath(out) != out.rstrip("/") and posixpath.normpath(out) != out:
         return None
     return out
+
+
+def map_local(path, mapping, to_local=True):
+    """调用方路径 <-> 本服务挂载路径；mapping 为空表示同一路径。"""
+    if not mapping:
+        return path
+    pm = [{"caller": m["caller"], "worker": m["local"]} for m in mapping]
+    return map_path(path, pm, "to_worker" if to_local else "to_caller")
+
+
+def list_sidecars(source_path, listdir=os.listdir):
+    """原片旁的外挂字幕：<原片名>.<后缀>.<srt|ass|ssa|vtt>。"""
+    d, name = posixpath.split(source_path)
+    stem = posixpath.splitext(name)[0]
+    try:
+        names = sorted(listdir(d))
+    except OSError:
+        return []
+    return [posixpath.join(d, n) for n in names
+            if n.startswith(stem + ".") and n.lower().endswith(SIDECAR_EXTS) and n != name]
 
 
 def in_windows(windows, now_struct):
@@ -158,6 +189,19 @@ CREATE TABLE IF NOT EXISTS workers (
     caps TEXT,
     last_seen REAL
 );
+CREATE TABLE IF NOT EXISTS grants (
+    token TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    worker_job_id TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    out_dir TEXT NOT NULL,
+    basename TEXT NOT NULL,
+    subtitles TEXT NOT NULL DEFAULT '[]',
+    committed TEXT NOT NULL DEFAULT '[]',
+    created REAL NOT NULL,
+    revoked REAL
+);
+CREATE INDEX IF NOT EXISTS grants_wjob ON grants(worker_job_id);
 CREATE TABLE IF NOT EXISTS orphans (
     worker TEXT NOT NULL,
     worker_job_id TEXT NOT NULL,
@@ -224,6 +268,9 @@ class WorkerState:
         self.reasons = ["not_checked"]
         self.last_seen = None
         self.next_health = 0.0
+        self.device = None
+        self.ffmpeg_version = None
+        self.storage = spec.get("storage", "path")
 
 
 def _worker_token(spec):
@@ -250,9 +297,42 @@ class Scheduler:
         spec = self.workers[worker].spec
         return spec.get("path_map") or self.cfg["path_map"]
 
+    def worker_path(self, path, worker):
+        """调用方路径在某台 worker 上怎么访问：path 方式映射成 worker 路径，http 方式映射成本服务的挂载路径。"""
+        if self.workers[worker].storage == "http":
+            return map_local(path, self.cfg["local_path_map"])
+        return map_path(path, self.path_map(worker), "to_worker")
+
     def mappable(self, path):
-        return any(map_path(path, self.path_map(w), "to_worker") is not None for w in self.workers) if self.workers \
-            else map_path(path, self.cfg["path_map"], "to_worker") is not None
+        return any(self.worker_path(path, w) is not None for w in self.workers)
+
+    # ---------------------------------------------------------- 文件端口（http 方式）
+
+    def grant_lookup(self, token):
+        rows = self.store.q("SELECT * FROM grants WHERE token=? AND revoked IS NULL", (token,))
+        if not rows:
+            return None
+        r = rows[0]
+        return {"source_path": r["source_path"], "out_dir": r["out_dir"], "basename": r["basename"],
+                "subtitles": json.loads(r["subtitles"])}
+
+    def grant_commit(self, token, name, path, size, sha):
+        with self.store.lock:
+            rows = self.store.q("SELECT committed FROM grants WHERE token=?", (token,))
+            if not rows:
+                return
+            committed = json.loads(rows[0]["committed"]) + [{"name": name, "path": path, "size_bytes": size, "sha256": sha}]
+            self.store.x("UPDATE grants SET committed=? WHERE token=?", (json.dumps(committed, ensure_ascii=False), token))
+        tow_api.log("存储端收到 %s（%d 字节）" % (path, size))
+
+    def revoke_grants(self, now):
+        """派发已经结束的授权收回；收回超过一天的删掉。"""
+        active = {r["worker_job_id"] for r in self.store.q(
+            "SELECT worker_job_id FROM jobs WHERE state IN ('running','verifying') AND worker_job_id IS NOT NULL")}
+        for r in self.store.q("SELECT token, worker_job_id FROM grants WHERE revoked IS NULL"):
+            if r["worker_job_id"] not in active:
+                self.store.x("UPDATE grants SET revoked=? WHERE token=?", (now, r["token"]))
+        self.store.x("DELETE FROM grants WHERE revoked IS NOT NULL AND revoked < ?", (now - 86400,))
 
     # ---------------------------------------------------------- 接口
 
@@ -271,6 +351,8 @@ class Scheduler:
                 "last_seen_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(w.last_seen)) if w.last_seen else None,
                 "job_id": next((r["id"] for r in self.store.q(
                     "SELECT id FROM jobs WHERE state IN ('running','verifying') AND assigned_to=?", (w.name,))), None),
+                "ffmpeg_version": w.ffmpeg_version,
+                "device": w.device,
             })
         counts = {r["state"]: r["n"] for r in self.store.q("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state")}
         reasons = []
@@ -295,6 +377,7 @@ class Scheduler:
             "video": _dedupe([v for k in known for v in k.get("video", [])]),
             "audio": _dedupe([a for k in known for a in k.get("audio", [])]),
             "subtitle_modes": sorted({m for k in known for m in k.get("subtitle_modes", [])}),
+            "storage": {"source": ["path"], "output": ["path"]},
             "workers": workers,
         }
 
@@ -306,6 +389,8 @@ class Scheduler:
             raise tow_api.ApiError(409, "id_conflict", "id 已被另一份请求占用")
         if not self.workers:
             raise tow_api.ApiError(503, "unhealthy", "没有配置 worker", True)
+        if "path" not in request["source"] or request["output"].get("upload"):
+            raise tow_api.ApiError(422, "unsupported_target", "调度服务只接受 source.path / output.directory（存储方式由它和 worker 之间决定）")
         for p in [request["source"]["path"]] + ([request["output"]["directory"]] if request["output"].get("directory") else []):
             if not self.mappable(p):
                 raise tow_api.ApiError(400, "path_not_mapped", "路径不在映射表内：%s" % p)
@@ -361,6 +446,7 @@ class Scheduler:
         now = now or time.time()
         self.refresh_health(now)
         self.track(now)
+        self.revoke_grants(now)
         self.cancel_orphans()
         self.dispatch(now)
         self.prune(now)
@@ -380,6 +466,13 @@ class Scheduler:
             w.accepting = bool(caps.get("accepting"))
             w.reasons = list(caps.get("health_reasons") or [])
             w.last_seen = time.time()
+            w.device = caps.get("device")
+            w.ffmpeg_version = caps.get("ffmpeg_version")
+            need = "http" if w.storage == "http" else "path"
+            have = (caps.get("storage") or {"source": ["path"]}).get("source", [])
+            if need not in have:
+                w.healthy = w.accepting = False
+                w.reasons.append("storage_mismatch:%s" % need)
             stored = {k: caps[k] for k in ("containers", "video", "audio", "subtitle_modes") if k in caps}
             if self.caps.get(w.name) != stored:
                 self.caps[w.name] = stored
@@ -418,6 +511,11 @@ class Scheduler:
             self._guarded_update(r, "state=?, progress=?, last_seen=?, updated_at=?",
                                  ("verifying" if st == "verifying" else "running", progress, now, ts))
         elif st == "succeeded":
+            if w.storage == "http":
+                problem = self._check_committed(r, remote.get("result"))
+                if problem:
+                    self._failed_remote(r, {"code": "upload_failed", "message": problem, "retryable": True}, now)
+                    return
             result = self._map_result(remote.get("result"), w.name)
             if result is None:
                 self._guarded_update(r, "state='failed', finished_at=?, updated_at=?, error=?, progress=?",
@@ -452,16 +550,31 @@ class Scheduler:
                              (attempts, ts, _j(error), json.dumps(excluded), now + float(self.cfg["retry_backoff_s"])))
         tow_api.log("任务 %s 在 %s 上失败（%s），重新排队" % (r["id"], r["assigned_to"], error.get("code")))
 
+    def _check_committed(self, r, result):
+        """http 方式：worker 说成功了，要存储端确实收到了这个成品（大小一致）。"""
+        rows = self.store.q("SELECT committed FROM grants WHERE worker_job_id=?", (r["worker_job_id"],))
+        committed = [c for row in rows for c in json.loads(row["committed"])]
+        if not result:
+            return "worker 报成功但没有结果"
+        for c in committed:
+            if c["path"] == result["path"] and int(c["size_bytes"]) == int(result["size_bytes"]):
+                return None
+        return "worker 报成功，但存储端没有收到成品 %s" % result.get("path")
+
     def _map_result(self, result, worker):
         if not result:
             return None
-        pm = self.path_map(worker)
+        if self.workers[worker].storage == "http":
+            back = lambda p: map_local(p, self.cfg["local_path_map"], to_local=False)  # noqa: E731
+        else:
+            pm = self.path_map(worker)
+            back = lambda p: map_path(p, pm, "to_caller")  # noqa: E731
         out = copy.deepcopy(result)
-        out["path"] = map_path(result["path"], pm, "to_caller")
+        out["path"] = back(result["path"])
         if out["path"] is None:
             return None
         for sc in out.get("sidecars", []):
-            sc["path"] = map_path(sc["path"], pm, "to_caller")
+            sc["path"] = back(sc["path"])
             if sc["path"] is None:
                 return None
         return out
@@ -506,19 +619,57 @@ class Scheduler:
             if outcome in ("sent", "busy", "down"):
                 idle.remove(name)
 
+    def _http_request(self, r, req, wreq, name):
+        """http 方式：生成授权，把请求改成 HTTP 源 + 上传。返回授权令牌，配置不对返回 None。"""
+        files = self.cfg["files"]
+        if not files.get("enabled") or not files.get("base_url"):
+            self._fail_queued(r, "internal", "worker %s 是 http 存储方式，但调度服务没开文件端口（files）" % name)
+            return None
+        src = map_local(req["source"]["path"], self.cfg["local_path_map"])
+        out_dir = map_local(req["output"].get("directory") or posixpath.dirname(req["source"]["path"]), self.cfg["local_path_map"])
+        if src is None or out_dir is None:
+            self._fail_queued(r, "path_not_mapped", "路径映射不到调度服务的挂载目录")
+            return None
+        subs = list_sidecars(src) if req["target"]["subtitles"]["mode"] != "drop" else []
+        token = tow_files.new_token()
+        self.store.x("INSERT INTO grants (token, job_id, worker_job_id, source_path, out_dir, basename, subtitles, created) "
+                     "VALUES (?,?,?,?,?,?,?,?)",
+                     (token, r["id"], wreq["id"], src, out_dir, req["output"]["basename"], json.dumps(subs, ensure_ascii=False), time.time()))
+        base = files["base_url"].rstrip("/") + "/files/v1/" + token + "/"
+        source = {"uri": base + "source", "name": posixpath.basename(src)}
+        if "size_bytes" in req["source"]:
+            source["size_bytes"] = req["source"]["size_bytes"]
+        if subs:
+            source["external_subtitles"] = [{"name": posixpath.basename(p), "uri": "%ssub/%d" % (base, i)} for i, p in enumerate(subs)]
+        wreq["source"] = source
+        wreq["output"] = {"basename": req["output"]["basename"], "upload": {"url": base + "out/"}}
+        return token
+
     def _send(self, r, req, name, now):
         w = self.workers[name]
-        pm = self.path_map(name)
         wreq = copy.deepcopy(req)
         n = int(r["dispatches"]) + 1
         wreq["id"] = worker_job_id(r["id"], n)
-        wreq["source"]["path"] = map_path(req["source"]["path"], pm, "to_worker")
-        if req["output"].get("directory"):
-            wreq["output"]["directory"] = map_path(req["output"]["directory"], pm, "to_worker")
-        if wreq["source"]["path"] is None or wreq["output"].get("directory", "/") is None:
-            self._fail_queued(r, "path_not_mapped", "路径映射不到 worker %s" % name)
-            return "failed"
+        token = None
+        if w.storage == "http":
+            token = self._http_request(r, req, wreq, name)
+            if token is None:
+                return "failed"
+        else:
+            pm = self.path_map(name)
+            wreq["source"]["path"] = map_path(req["source"]["path"], pm, "to_worker")
+            if req["output"].get("directory"):
+                wreq["output"]["directory"] = map_path(req["output"]["directory"], pm, "to_worker")
+            if wreq["source"]["path"] is None or wreq["output"].get("directory", "/") is None:
+                self._fail_queued(r, "path_not_mapped", "路径映射不到 worker %s" % name)
+                return "failed"
         self.store.x("UPDATE jobs SET dispatches=? WHERE id=?", (n, r["id"]))
+        outcome = self._submit_to(w, r, wreq, name, now)
+        if outcome != "sent" and token:
+            self.store.x("UPDATE grants SET revoked=? WHERE token=?", (time.time(), token))
+        return outcome
+
+    def _submit_to(self, w, r, wreq, name, now):
         try:
             status, _ = w.client.submit(wreq)
         except tow_api.ClientError as e:
@@ -567,6 +718,10 @@ def _dedupe(items):
 
 def start(cfg, tokens=None):
     sched = Scheduler(cfg)
+    files = cfg["files"]
+    if files.get("enabled"):
+        sched.files_srv = tow_files.start_file_server(sched.grant_lookup, files["listen"], int(files["port"]),
+                                                      on_commit=sched.grant_commit, space_margin=files["space_margin_bytes"])
     sched.refresh_health(time.time(), force=True)
     threading.Thread(target=sched.run_forever, name="tow-dispatch", daemon=True).start()
     if tokens is None:
@@ -589,6 +744,8 @@ def main(argv=None):
     sched.stop_event.set()
     sched.kick.set()
     srv.shutdown()
+    if getattr(sched, "files_srv", None):
+        sched.files_srv.shutdown()
     return 0
 
 

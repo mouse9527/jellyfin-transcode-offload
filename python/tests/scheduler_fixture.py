@@ -15,18 +15,20 @@ PATH_MAP = [{"caller": "/media/videostation", "worker": "/mnt/nas/VideoStation"}
 
 
 class Env:
-    def __init__(self, n_workers=2, run_s=0.3, **cfg_over):
+    def __init__(self, n_workers=2, run_s=0.3, fake_cls=None, worker_extra=None, **cfg_over):
         self.tmp = tempfile.mkdtemp(prefix="tow-sched-")
         self.fakes = {}
         self.fake_srv = {}
         workers = []
         for i in range(n_workers):
             name = "phone-%s" % "abcdefgh"[i]
-            fb = fake_backend.FakeBackend(instance=name, run_s=run_s, slow_s=30.0, max_concurrency=1)
+            fb = (fake_cls or fake_backend.FakeBackend)(instance=name, run_s=run_s, slow_s=30.0, max_concurrency=1)
             srv = tow_api.start_server(fb, "127.0.0.1", 0, [WORKER_TOKEN])
             self.fakes[name] = fb
             self.fake_srv[name] = srv
-            workers.append({"name": name, "url": "http://127.0.0.1:%d" % srv.server_address[1], "token": WORKER_TOKEN})
+            spec = {"name": name, "url": "http://127.0.0.1:%d" % srv.server_address[1], "token": WORKER_TOKEN}
+            spec.update(worker_extra or {})
+            workers.append(spec)
         self.cfg = tow_scheduler.merge(tow_scheduler.DEFAULT_CONFIG, {
             "listen": "127.0.0.1", "port": 0, "db": os.path.join(self.tmp, "s.sqlite3"),
             "workers": workers, "path_map": PATH_MAP, "tick_s": 0.05, "health_s": 0.1,
@@ -45,6 +47,10 @@ class Env:
         self.sched.kick.set()
         self.srv.shutdown()
         self.srv.server_close()
+        files_srv = getattr(self.sched, "files_srv", None)
+        if files_srv:
+            files_srv.shutdown()
+            files_srv.server_close()
 
     def stop_fake(self, name):
         srv = self.fake_srv.pop(name, None)
