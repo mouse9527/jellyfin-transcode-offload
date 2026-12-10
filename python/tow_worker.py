@@ -135,6 +135,13 @@ def load_config(path):
     return cfg
 
 
+def _remove_quiet(p):
+    try:
+        os.remove(p)
+    except OSError:
+        pass
+
+
 class JobFailure(Exception):
     def __init__(self, code, message, retryable=False):
         super().__init__(message)
@@ -1143,7 +1150,7 @@ class Worker:
                 if not os.path.exists(sp) or os.path.getsize(sp) == 0:
                     skipped.append({"codec": "embedded", "language": sub["language"], "reason": "unsupported_codec"})
                     continue
-                if self._place(sp, sub["path"]):
+                if self._place(sp, sub["path"], shared=not upload):
                     sidecars.append({"path": sub["path"], "language": sub["language"], "format": sub["format"], "origin": "embedded"})
             for ext in external:
                 tmp = ext["path"] + ".part"
@@ -1156,7 +1163,7 @@ class Worker:
                     except tow_files.TransferError as e:
                         tow_api.log("外挂字幕下载失败，跳过：%s %s" % (posixpath.basename(ext["src"]), e.message))
                         continue
-                if self._place(tmp, ext["path"]):
+                if self._place(tmp, ext["path"], shared=not upload):
                     sidecars.append({"path": ext["path"], "language": ext["language"], "format": ext["format"], "origin": "external"})
 
             self._check_cancel(job["id"])
@@ -1168,9 +1175,9 @@ class Worker:
                 shutil.rmtree(work_dir, ignore_errors=True)
             else:
                 with self.lock:
-                    if os.path.exists(final):
+                    # 片库目录是共享的：只用硬链接原子排他地放（目标已存在就失败，不覆盖），不用「先查再 rename」
+                    if not self._place(part, final, shared=True):
                         raise JobFailure("output_exists", "成品在校验期间出现了：%s" % final)
-                    os.replace(part, final)
                     self.parts.pop(job["id"], None)
                 result_path = final
                 summary["size_bytes"] = os.path.getsize(final)
@@ -1243,8 +1250,16 @@ class Worker:
             job["progress"]["upload_percent"] = 100.0
         return result_path, uploaded
 
-    def _place(self, tmp, final):
-        """外挂字幕改名；同名文件已存在（例如人工放的 .zh.srt）就不覆盖。"""
+    def _place(self, tmp, final, shared):
+        """把临时文件放到最终名字；同名文件已存在（例如人工放的 .zh.srt）就不覆盖，返回 False。
+        shared（片库目录）：只用硬链接，目标已存在时原子地失败；存储不支持硬链接就让任务失败，不退回 rename。
+        不 shared（本机暂存目录，只有本任务写）：查一下再 rename 就够了（Android 应用目录未必允许硬链接）。"""
+        if shared:
+            try:
+                return tow_files._place_no_overwrite(tmp, final)
+            except tow_files.NoExclusivePublish as e:
+                _remove_quiet(tmp)
+                raise JobFailure("internal", "输出目录不支持硬链接，不能保证不覆盖，拒绝写入：%s" % e, False)
         if os.path.exists(final):
             os.remove(tmp)
             return False
