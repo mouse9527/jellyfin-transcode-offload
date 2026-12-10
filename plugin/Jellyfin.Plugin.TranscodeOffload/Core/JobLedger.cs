@@ -58,6 +58,8 @@ public sealed class LedgerEntry
     public int VerifyFailures { get; set; }
     /// <summary>output_primary / source_primary / jellyfin（Jellyfin 按文件名自己归了组，默认版本由它决定）。</summary>
     public string? LinkMode { get; set; }
+    /// <summary>插件自己做的版本链接的日志（Jellyfin 按文件名归组时没有）。</summary>
+    public LinkJournal? Link { get; set; }
     public int Priority { get; set; }
     public long? SourceSize { get; set; }
     public double? SourceDurationSeconds { get; set; }

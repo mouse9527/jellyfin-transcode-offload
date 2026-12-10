@@ -25,6 +25,15 @@
             <div class="verticalSection"><h3 class="sectionTitle">失败 / 取消</h3><div id="failed"></div></div>
             <div class="verticalSection"><h3 class="sectionTitle">需要人工看的片子</h3><div id="flags"></div></div>
             <div class="verticalSection"><h3 class="sectionTitle">已完成</h3><div id="done"></div></div>
+            <div class="verticalSection">
+                <h3 class="sectionTitle">版本链接（停用 / 卸载插件前用）</h3>
+                <p class="fieldDescription">插件改过 Jellyfin 数据库里的版本链接（成品当主版本）。停用或卸载前先「撤销全部链接」，再「核对」确认每条都是 restored。步骤见插件 README「停用 / 卸载与恢复」。</p>
+                <div class="flex align-items-center" style="gap:0.6em;flex-wrap:wrap;margin:0.5em 0;">
+                    <button is="emby-button" type="button" id="btnAudit" class="raised button-alt"><span>核对链接</span></button>
+                    <button is="emby-button" type="button" id="btnUnlinkAll" class="raised button-alt"><span>撤销全部链接并关闭插件</span></button>
+                </div>
+                <div id="links"></div>
+            </div>
         </div>
     </div>
     <script type="text/javascript">
@@ -128,6 +137,23 @@
             api('POST', 'Sweep').then(function () { Dashboard.alert('已开始扫描（插件总开关关着时不会提交）。'); setTimeout(refresh, 3000); });
         });
         page.querySelector('#btnRefresh').addEventListener('click', refresh);
+
+        function renderLinks(rows) {
+            page.querySelector('#links').innerHTML = (rows || []).map(function (r) {
+                return '<div class="fieldDescription">' + esc(r.Status) + ' · ' + esc(r.Name) + ' · ' + esc(r.Mode) + (r.Step ? '（' + esc(r.Step) + '）' : '')
+                    + (r.PrimaryPath ? ' · 主 ' + esc(r.PrimaryPath) + ' / 备 ' + esc(r.AlternatePath) : '')
+                    + ((r.Problems || []).length ? ' · ' + esc(r.Problems.join('；')) : '') + '</div>';
+            }).join('') || '<p class="fieldDescription">插件没有做过版本链接</p>';
+        }
+
+        page.querySelector('#btnAudit').addEventListener('click', function () {
+            ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('TranscodeOffload/Links'), dataType: 'json' }).then(renderLinks);
+        });
+        page.querySelector('#btnUnlinkAll').addEventListener('click', function () {
+            if (!window.confirm('关闭插件，并把插件做过的全部版本链接撤回原样？成品文件不会删除。')) { return; }
+            ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl('TranscodeOffload/Links/UnlinkAll'), dataType: 'json' }).then(function (rows) { renderLinks(rows); refresh(); },
+                function (e) { Dashboard.alert('撤销失败' + (e && e.status ? '（HTTP ' + e.status + '）' : '') + '，看 Jellyfin 日志后重试（撤销可以重复执行）。'); });
+        });
         page.querySelector('#lnkSettings').addEventListener('click', function (e) { e.preventDefault(); Dashboard.navigate('configurationpage?name=Transcode%20Offload'); });
 
         page.addEventListener('pageshow', function () { refresh(); timer = setInterval(refresh, 10000); });

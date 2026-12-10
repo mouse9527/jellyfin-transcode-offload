@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Net.Mime;
 using System.Threading;
 using System.Threading.Tasks;
@@ -41,6 +42,18 @@ public class TranscodeOffloadController : ControllerBase
             return StatusCode(StatusCodes.Status502BadGateway, new ErrorEnvelope { Error = new ErrorBody { Code = ex.Code, Message = ex.Message, Retryable = ex.Retryable } });
         }
     }
+
+    /// <summary>插件做过的版本链接逐条核对（停用 / 卸载前后用）。</summary>
+    [HttpGet("Links")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<List<LinkAuditRow>>> GetLinks(CancellationToken ct)
+        => Ok(await _engine.AuditLinksAsync(ct).ConfigureAwait(false));
+
+    /// <summary>停用 / 卸载前用：关掉插件并撤销它做过的全部版本链接（含做了一半的），返回撤销后的核对结果。</summary>
+    [HttpPost("Links/UnlinkAll")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public async Task<ActionResult<List<LinkAuditRow>>> UnlinkAll(CancellationToken ct)
+        => Ok(await _engine.UnlinkAllAsync(ct).ConfigureAwait(false));
 
     [HttpPost("Sweep")]
     [ProducesResponseType(StatusCodes.Status202Accepted)]

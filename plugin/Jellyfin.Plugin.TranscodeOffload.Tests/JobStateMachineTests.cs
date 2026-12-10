@@ -180,6 +180,7 @@ public class JobStateMachineTests
     [InlineData(LinkDecision.LinkSourcePrimary, EntryState.Done, "source_primary")]
     [InlineData(LinkDecision.SourceMissing, EntryState.Failed, null)]
     [InlineData(LinkDecision.Conflict, EntryState.Failed, null)]
+    [InlineData(LinkDecision.GroupedSourceDefault, EntryState.AwaitingLink, null)]
     public void LinkOutcomes(LinkDecision d, EntryState state, string? mode)
     {
         var e = Build.Entry();
@@ -187,6 +188,21 @@ public class JobStateMachineTests
         JobStateMachine.ApplyLink(e, d, Now);
         Assert.Equal(state, e.State);
         Assert.Equal(mode, e.LinkMode);
+    }
+
+    [Fact]
+    public void SourceDefaultIsReportedThenClearedOnceFixed()
+    {
+        var e = Build.Entry();
+        e.State = EntryState.AwaitingLink;
+        JobStateMachine.ApplyLink(e, LinkDecision.GroupedSourceDefault, Now);
+        Assert.Equal((EntryState.AwaitingLink, "default_is_source"), (e.State, e.ErrorCode));
+
+        // 原片改名、重扫后主版本变成成品
+        JobStateMachine.ApplyLink(e, LinkDecision.AlreadyGrouped, Now);
+        Assert.Equal(EntryState.Done, e.State);
+        Assert.Null(e.ErrorCode);
+        Assert.Equal("jellyfin", e.LinkMode);
     }
 
     [Fact]

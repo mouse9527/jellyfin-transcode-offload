@@ -5,11 +5,12 @@ namespace Jellyfin.Plugin.TranscodeOffload.Tests;
 public class VersionLinkPlannerTests
 {
     private static LinkFacts F(bool src = true, bool outp = true, bool same = false, bool listed = false,
-                               bool srcAlt = false, bool outAlt = false, bool preferOutput = true)
+                               bool srcAlt = false, bool outAlt = false, bool preferOutput = true, bool defaultOutput = false)
         => new()
         {
             SourceFound = src, OutputFound = outp, SameItem = same, OutputListedBySource = listed,
             SourceIsAlternateOfOther = srcAlt, OutputIsAlternateOfOther = outAlt, PreferOutputPrimary = preferOutput,
+            DefaultIsOutput = defaultOutput,
         };
 
     [Fact]
@@ -21,9 +22,19 @@ public class VersionLinkPlannerTests
     [Fact]
     public void JellyfinFilenameGroupingIsNotLinkedAgain()
     {
-        // 文件名多版本：成品不是单独条目，但出现在原片的版本列表里
-        Assert.Equal(LinkDecision.AlreadyGrouped, VersionLinkPlanner.Decide(F(outp: false, listed: true)));
-        Assert.Equal(LinkDecision.AlreadyGrouped, VersionLinkPlanner.Decide(F(same: true)));
+        // 文件名多版本：成品不是单独条目，但出现在原片的版本列表里；主版本是成品 → 不再加链接
+        Assert.Equal(LinkDecision.AlreadyGrouped, VersionLinkPlanner.Decide(F(outp: false, listed: true, defaultOutput: true)));
+        Assert.Equal(LinkDecision.AlreadyGrouped, VersionLinkPlanner.Decide(F(same: true, defaultOutput: true)));
+    }
+
+    [Fact]
+    public void FilenameGroupingWithSourceAsDefaultIsNotDone()
+    {
+        // 原片文件名 = 文件夹名时 12.4 让原片当主版本，默认会播原片：不算完成
+        Assert.Equal(LinkDecision.GroupedSourceDefault, VersionLinkPlanner.Decide(F(outp: false, listed: true)));
+        Assert.Equal(LinkDecision.GroupedSourceDefault, VersionLinkPlanner.Decide(F(same: true)));
+        // 配置成「原片当默认」时按原样接受
+        Assert.Equal(LinkDecision.AlreadyGrouped, VersionLinkPlanner.Decide(F(listed: true, preferOutput: false)));
     }
 
     [Fact]

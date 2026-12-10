@@ -16,12 +16,20 @@ public sealed class LinkFacts
     /// <summary>成品已经是别的条目（不是原片）的备用版本。</summary>
     public bool OutputIsAlternateOfOther { get; init; }
     public bool PreferOutputPrimary { get; init; }
+    /// <summary>
+    /// 条目默认播放的就是成品：版本组的主版本（库里显示、点播放时 GetMediaSources 排第一的那个）的文件是成品。
+    /// 只在已经同组时有意义。
+    /// </summary>
+    public bool DefaultIsOutput { get; init; }
 }
 
 /// <summary>
 /// 在 Jellyfin 进程内把成品挂成同条目的版本（数据库链接，和后台「合并版本」一样，不依赖文件名）。
 /// 默认播放的是条目自己的那个文件（12.4 的 GetMediaSources 把自己排第一），所以「默认播放成品」= 让成品当主版本。
-/// Jellyfin 已经按文件名自己归了组时不再加链接（否则版本列表里同一个文件出现两次）。
+/// Jellyfin 已经按文件名自己归了组时不再加链接（否则版本列表里同一个文件出现两次），但要确认默认播放的是成品：
+/// 12.4 按文件名归组时，文件名和文件夹名完全相同的那个文件当主版本（VideoListResolver），常见的「原片名 = 文件夹名」
+/// 就会让原片当主版本、默认播放原片。这种情况不算完成，标出来要求把原片改名加规格标签后重扫（M-724 的整理方案），
+/// 改名重扫后下一轮复查通过才完成。按文件名归的组每次扫库都会重建，插件不去改它的主版本。
 /// </summary>
 public static class VersionLinkPlanner
 {
@@ -34,7 +42,7 @@ public static class VersionLinkPlanner
 
         if (f.SameItem || f.OutputListedBySource)
         {
-            return LinkDecision.AlreadyGrouped;
+            return !f.PreferOutputPrimary || f.DefaultIsOutput ? LinkDecision.AlreadyGrouped : LinkDecision.GroupedSourceDefault;
         }
 
         if (!f.OutputFound)

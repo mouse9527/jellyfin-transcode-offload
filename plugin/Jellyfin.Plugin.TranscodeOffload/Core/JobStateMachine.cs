@@ -15,6 +15,8 @@ public enum LinkDecision
     SourceMissing,
     /// <summary>原片或成品已经属于别的版本组，不自动动，标给 Owner。</summary>
     Conflict,
+    /// <summary>Jellyfin 已按文件名归组，但主版本是原片（默认会播原片）：等原片改名后复查。</summary>
+    GroupedSourceDefault,
 }
 
 /// <summary>台账状态机（纯函数，单测覆盖）。服务端的重试（换手机）由调度服务做；这里只管插件层面的重新提交。</summary>
@@ -181,14 +183,23 @@ public static class JobStateMachine
             case LinkDecision.AlreadyGrouped:
                 e.State = EntryState.Done;
                 e.LinkMode ??= "jellyfin";
+                e.ErrorCode = e.ErrorMessage = null;
                 break;
             case LinkDecision.LinkOutputPrimary:
                 e.State = EntryState.Done;
                 e.LinkMode = "output_primary";
+                e.ErrorCode = e.ErrorMessage = null;
                 break;
             case LinkDecision.LinkSourcePrimary:
                 e.State = EntryState.Done;
                 e.LinkMode = "source_primary";
+                e.ErrorCode = e.ErrorMessage = null;
+                break;
+            case LinkDecision.GroupedSourceDefault:
+                // 不算完成：留在 AwaitingLink，每轮复查；原片改名重扫后主版本变成成品就完成
+                e.State = EntryState.AwaitingLink;
+                e.ErrorCode = "default_is_source";
+                e.ErrorMessage = "Jellyfin 按文件名归组，主版本是原片（原片文件名和文件夹名相同），默认会播原片；把原片改名加规格标签（如「<文件夹名> - 2160p Remux」）后重新扫库";
                 break;
             case LinkDecision.SourceMissing:
                 e.State = EntryState.Failed;

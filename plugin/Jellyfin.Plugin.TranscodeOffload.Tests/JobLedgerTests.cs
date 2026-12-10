@@ -60,6 +60,31 @@ public sealed class JobLedgerTests : IDisposable
     }
 
     [Fact]
+    public void LinkJournalSurvivesRestart()
+    {
+        var path = Path.Combine(_dir, "j.json");
+        var ledger = new JobLedger(path);
+        var e = Build.Entry();
+        var a = Guid.NewGuid();
+        e.Link = new LinkJournal
+        {
+            Mode = "output_primary", PrimaryId = Guid.NewGuid(), AlternateId = a, AlternatePrevLinks = { Guid.NewGuid() },
+            Step = LinkJournal.AlternateSaved,
+        };
+        ledger.Upsert(e);
+        ledger.Save();
+
+        var again = new JobLedger(path);
+        again.Load();
+        var j = again.Find(e.Key)!.Link!;
+        Assert.Equal(LinkJournal.AlternateSaved, j.Step);
+        Assert.Equal(a, j.AlternateId);
+        Assert.Single(j.AlternatePrevLinks);
+        Assert.True(j.Interrupted);
+        Assert.False(j.NeedsRerouteBack);
+    }
+
+    [Fact]
     public void FlagsCanBeCleared()
     {
         var ledger = new JobLedger(Path.Combine(_dir, "f.json"));

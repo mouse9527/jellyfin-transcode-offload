@@ -323,7 +323,14 @@ public sealed class OffloadEngine : IDisposable
                             await VerifyAsync(e, ct).ConfigureAwait(false);
                             break;
                         case EntryState.AwaitingLink:
-                            var d = await _linker.TryLinkAsync(e.SourcePath, e.OutputPath ?? e.ExpectedOutputPath, cfg.PreferOutputAsDefault, ct).ConfigureAwait(false);
+                            if (e.Link is { Interrupted: true })
+                            {
+                                // 上次链接做了一半（Jellyfin 重启、异常）：先撤回原样，再按现状重新判断
+                                await _linker.RollbackAsync(e.Link, Ledger.Save, ct).ConfigureAwait(false);
+                                e.Notes.Add("上次版本链接中断（做到 " + e.Link.Step + "），已撤回原样后重做");
+                            }
+
+                            var d = await _linker.TryLinkAsync(e, cfg.PreferOutputAsDefault, Ledger.Save, ct).ConfigureAwait(false);
                             JobStateMachine.ApplyLink(e, d, now);
                             if (d == LinkDecision.Wait && e.VerifiedUtc < now.AddMinutes(-10))
                             {
@@ -333,6 +340,14 @@ public sealed class OffloadEngine : IDisposable
                             if (d == LinkDecision.Conflict)
                             {
                                 Ledger.SetFlag(e.SourcePath, "link_conflict", e.Hits, now);
+                            }
+                            else if (d == LinkDecision.GroupedSourceDefault)
+                            {
+                                Ledger.SetFlag(e.SourcePath, "default_is_source", e.Hits, now);
+                            }
+                            else if (e.State == EntryState.Done)
+                            {
+                                Ledger.ClearFlag(e.SourcePath);
                             }
 
                             break;
@@ -404,6 +419,12 @@ public sealed class OffloadEngine : IDisposable
                     e.UpdatedUtc = now;
                     e.Notes.Add("对账发现版本链接丢了，重新挂");
                 }
+                else if (Config.PreferOutputAsDefault && !facts.DefaultIsOutput)
+                {
+                    e.State = EntryState.AwaitingLink;
+                    e.UpdatedUtc = now;
+                    e.Notes.Add("对账发现默认播放的不是成品，重新检查");
+                }
             }
 
             Ledger.Save();
@@ -412,6 +433,86 @@ public sealed class OffloadEngine : IDisposable
         {
             _gate.Release();
         }
+    }
+
+    // ------------------------------------------------------------------ 停用 / 卸载前：撤销链接、核对
+
+    /// <summary>每条插件做过（或做了一半）的版本链接按日志核对现状；Jellyfin 按文件名归组的条目插件没改数据库，列出来但不用撤。</summary>
+    public async Task<List<LinkAuditRow>> AuditLinksAsync(CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var rows = new List<LinkAuditRow>();
+            foreach (var e in Ledger.Entries())
+            {
+                if (e.Link is null)
+                {
+                    if (e.LinkMode == "jellyfin")
+                    {
+                        rows.Add(new LinkAuditRow { Key = e.Key, Name = e.Name, Mode = "jellyfin", Status = "jellyfin_grouping" });
+                    }
+
+                    continue;
+                }
+
+                var (status, problems) = _linker.Audit(e.Link);
+                rows.Add(new LinkAuditRow
+                {
+                    Key = e.Key,
+                    Name = e.Name,
+                    Mode = e.Link.Mode,
+                    Step = e.Link.Step,
+                    PrimaryId = e.Link.PrimaryId,
+                    PrimaryPath = e.Link.PrimaryPath,
+                    AlternateId = e.Link.AlternateId,
+                    AlternatePath = e.Link.AlternatePath,
+                    Status = status,
+                    Problems = problems,
+                });
+            }
+
+            return rows;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 停用 / 卸载前用：先关掉插件（不再提交、不再链接），再把插件做过的每条链接（含做了一半的）按日志撤回原样，
+    /// 台账里这些条目记为已取消（unlinked）。返回撤销后的核对结果。成品文件不删（删不删由 Owner 定）。
+    /// </summary>
+    public async Task<List<LinkAuditRow>> UnlinkAllAsync(CancellationToken ct)
+    {
+        if (Plugin.Instance is { } plugin)
+        {
+            plugin.Configuration.Enabled = false;
+            plugin.SaveConfiguration();
+        }
+
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var now = DateTime.UtcNow;
+            foreach (var e in Ledger.Entries().Where(x => x.Link is not null && x.Link.Step != LinkJournal.RolledBack))
+            {
+                await _linker.RollbackAsync(e.Link!, Ledger.Save, ct).ConfigureAwait(false);
+                e.State = EntryState.Cancelled;
+                e.LinkMode = null;
+                e.ErrorCode = "unlinked";
+                e.ErrorMessage = "停用插件前撤销了版本链接";
+                e.UpdatedUtc = now;
+                Ledger.Save();
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        return await AuditLinksAsync(ct).ConfigureAwait(false);
     }
 
     // ------------------------------------------------------------------ 页面按钮

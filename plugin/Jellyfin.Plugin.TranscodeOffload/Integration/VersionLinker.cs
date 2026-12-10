@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,6 +16,10 @@ namespace Jellyfin.Plugin.TranscodeOffload.Integration;
 /// 进程内把成品挂成原片同条目的版本：和 12.4 的 /Videos/MergeVersions 同样的数据库链接（SetPrimaryVersionId +
 /// LinkedAlternateVersions + RerouteLinkedChildReferencesAsync），但不需要 API key 和管理员身份，主版本由我们指定。
 /// 调用方（OffloadEngine）保证同一时间只做一个链接。
+///
+/// 可恢复：动数据库前先把两边原来的样子记进链接日志（<see cref="LinkJournal"/>，存在台账里），每做完一步落一次盘。
+/// 写入顺序保证任何一步中断都不会把条目藏起来：先让主版本列出备用版本，再让备用版本指向主版本
+/// （反过来的话，中断时备用版本被藏起来、主版本又不列它，库里就看不到了）。中断的链接由 <see cref="RollbackAsync"/> 撤回原样。
 /// </summary>
 public sealed class VersionLinker
 {
@@ -38,6 +43,14 @@ public sealed class VersionLinker
         var src = source;
         var outp = output;
         var listed = src is not null && src.GetAllVersions().Any(v => string.Equals(v.Path, outputPath, StringComparison.Ordinal));
+
+        // 默认播放 = 版本组主版本自己的文件（12.4 GetMediaSources 把条目自己排第一；库里显示、被点播放的是主版本）
+        var head = src;
+        if (src?.PrimaryVersionId is Guid headId && _library.GetItemById(headId) is Video primaryOfGroup)
+        {
+            head = primaryOfGroup;
+        }
+
         return new LinkFacts
         {
             SourceFound = src is not null,
@@ -47,12 +60,15 @@ public sealed class VersionLinker
             SourceIsAlternateOfOther = src?.PrimaryVersionId is Guid p && (outp is null || !p.Equals(outp.Id)),
             OutputIsAlternateOfOther = outp?.PrimaryVersionId is Guid q && (src is null || !q.Equals(src.Id)),
             PreferOutputPrimary = preferOutputPrimary,
+            DefaultIsOutput = head is not null && string.Equals(head.Path, outputPath, StringComparison.Ordinal),
         };
     }
 
-    public async Task<LinkDecision> TryLinkAsync(string sourcePath, string outputPath, bool preferOutputPrimary, CancellationToken ct)
+    /// <summary>判断并（需要时）链接。entry.Link 记链接日志，save 把台账落盘（每一步之后调用）。</summary>
+    public async Task<LinkDecision> TryLinkAsync(LedgerEntry entry, bool preferOutputPrimary, Action save, CancellationToken ct)
     {
-        var facts = Inspect(sourcePath, outputPath, preferOutputPrimary, out var source, out var output);
+        var outputPath = entry.OutputPath ?? entry.ExpectedOutputPath;
+        var facts = Inspect(entry.SourcePath, outputPath, preferOutputPrimary, out var source, out var output);
         var decision = VersionLinkPlanner.Decide(facts);
         if (decision != LinkDecision.LinkOutputPrimary && decision != LinkDecision.LinkSourcePrimary)
         {
@@ -62,35 +78,112 @@ public sealed class VersionLinker
         // FindByPath 给的是新建的副本；按 id 取缓存里共享的那个实例再改
         var src = _library.GetItemById(source!.Id) as Video ?? source;
         var outp = _library.GetItemById(output!.Id) as Video ?? output;
-        if (decision == LinkDecision.LinkOutputPrimary)
+        var outputPrimary = decision == LinkDecision.LinkOutputPrimary;
+        var primary = outputPrimary ? outp : src;
+        var alternate = outputPrimary ? src : outp;
+
+        var now = DateTime.UtcNow;
+        var journal = new LinkJournal
+        {
+            Mode = outputPrimary ? "output_primary" : "source_primary",
+            PrimaryId = primary.Id,
+            PrimaryPath = primary.Path,
+            AlternateId = alternate.Id,
+            AlternatePath = alternate.Path,
+            PrimaryPrevLinks = LinkIds(primary),
+            PrimaryPrevPrimaryId = primary.PrimaryVersionId,
+            AlternatePrevLinks = LinkIds(alternate),
+            AlternatePrevPrimaryId = alternate.PrimaryVersionId,
+            StartedUtc = now,
+            UpdatedUtc = now,
+        };
+        entry.Link = journal;
+        save();
+
+        if (outputPrimary)
         {
             CopyProviderIds(src, outp);
-            await MergeAsync(outp, src, ct).ConfigureAwait(false);
+        }
+
+        await MergeAsync(primary, alternate, journal, save, ct).ConfigureAwait(false);
+
+        if (outputPrimary)
+        {
             // 成品当主版本后，条目的元数据按成品重新刷新一次（已带上原片的 TMDB 等 id）
             _providers.QueueRefresh(
                 outp.Id,
                 new MetadataRefreshOptions(new DirectoryService(_fileSystem)) { MetadataRefreshMode = MetadataRefreshMode.Default },
                 RefreshPriority.Normal);
         }
-        else
-        {
-            await MergeAsync(src, outp, ct).ConfigureAwait(false);
-        }
 
-        _logger.LogInformation("已把 {Output} 和 {Source} 挂成同一条目（{Mode}）", outputPath, sourcePath, decision);
+        Mark(journal, LinkJournal.Done, save);
+        _logger.LogInformation("已把 {Output} 和 {Source} 挂成同一条目（{Mode}）", outputPath, entry.SourcePath, decision);
         return decision;
     }
 
-    private async Task MergeAsync(Video primary, Video alternate, CancellationToken ct)
+    /// <summary>
+    /// 把链接撤回到日志里记的原样（中途失败或停用插件前用）。幂等：每一步都直接写成「原来的值」，做到哪一步中断都能重跑。
+    /// </summary>
+    public async Task RollbackAsync(LinkJournal j, Action save, CancellationToken ct)
     {
-        var ids = VersionLinkPlanner.MergeLinkIds(
-            primary.Id,
-            primary.LinkedAlternateVersions.Select(l => l.ItemId),
-            alternate.Id,
-            alternate.LinkedAlternateVersions.Select(l => l.ItemId));
+        var primary = _library.GetItemById(j.PrimaryId) as Video;
+        var alternate = _library.GetItemById(j.AlternateId) as Video;
 
-        // 备用版本原来带着的链接转给新主版本
-        foreach (var id in alternate.LinkedAlternateVersions.Select(l => l.ItemId).OfType<Guid>())
+        // 成品当主版本时，播放列表 / 合集里对原片的引用被改到了成品上：改回原片
+        if (j.NeedsRerouteBack && primary is not null && alternate is not null)
+        {
+            await _library.RerouteLinkedChildReferencesAsync(primary.Id, alternate.Id).ConfigureAwait(false);
+        }
+
+        if (alternate is not null)
+        {
+            alternate.SetPrimaryVersionId(j.AlternatePrevPrimaryId);
+            alternate.LinkedAlternateVersions = ToLinks(j.AlternatePrevLinks);
+            await alternate.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+        }
+
+        // 备用版本原来带着的链接：链接时转给了新主版本，还回去
+        foreach (var id in j.AlternatePrevLinks)
+        {
+            if (_library.GetItemById(id) is Video moved)
+            {
+                moved.SetPrimaryVersionId(j.AlternateId);
+                await moved.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+            }
+        }
+
+        if (primary is not null)
+        {
+            primary.SetPrimaryVersionId(j.PrimaryPrevPrimaryId);
+            primary.LinkedAlternateVersions = ToLinks(j.PrimaryPrevLinks);
+            await primary.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+        }
+
+        Mark(j, LinkJournal.RolledBack, save);
+        _logger.LogInformation("已撤销 {Alternate} → {Primary} 的版本链接", j.AlternatePath, j.PrimaryPath);
+    }
+
+    /// <summary>按日志核对两边条目的现状。</summary>
+    public (string Status, List<string> Problems) Audit(LinkJournal j)
+        => LinkAudit.Check(j, StateOf(j.PrimaryId), StateOf(j.AlternateId));
+
+    private VersionState StateOf(Guid id)
+        => _library.GetItemById(id) is Video v
+            ? new VersionState { Exists = true, PrimaryVersionId = v.PrimaryVersionId, LinkedIds = LinkIds(v) }
+            : new VersionState { Exists = false };
+
+    private async Task MergeAsync(Video primary, Video alternate, LinkJournal j, Action save, CancellationToken ct)
+    {
+        var ids = VersionLinkPlanner.MergeLinkIds(primary.Id, j.PrimaryPrevLinks.Select(g => (Guid?)g), alternate.Id, j.AlternatePrevLinks.Select(g => (Guid?)g));
+
+        // 1. 主版本先列出所有版本（此时备用版本还独立显示：中断最多是「多显示一个」，不会藏掉任何条目）
+        primary.SetPrimaryVersionId(null);
+        primary.LinkedAlternateVersions = ToLinks(ids);
+        await primary.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+        Mark(j, LinkJournal.PrimarySaved, save);
+
+        // 2. 备用版本原来带着的链接转给新主版本（主版本已经列着它们）
+        foreach (var id in j.AlternatePrevLinks)
         {
             if (!id.Equals(primary.Id) && _library.GetItemById(id) is Video moved)
             {
@@ -99,17 +192,31 @@ public sealed class VersionLinker
             }
         }
 
+        Mark(j, LinkJournal.Moved, save);
+
+        // 3. 备用版本指向主版本（从库里隐藏）
         alternate.SetPrimaryVersionId(primary.Id);
         alternate.LinkedAlternateVersions = Array.Empty<LinkedChild>();
         await alternate.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
-        await _library.RerouteLinkedChildReferencesAsync(alternate.Id, primary.Id).ConfigureAwait(false);
+        Mark(j, LinkJournal.AlternateSaved, save);
 
-        primary.SetPrimaryVersionId(null);
-        primary.LinkedAlternateVersions = ids
-            .Select(id => new LinkedChild { ItemId = id, Type = LinkedChildType.LinkedAlternateVersion })
-            .ToArray();
-        await primary.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+        // 4. 播放列表 / 合集里对备用版本的引用改到主版本
+        await _library.RerouteLinkedChildReferencesAsync(alternate.Id, primary.Id).ConfigureAwait(false);
+        Mark(j, LinkJournal.Rerouted, save);
     }
+
+    private static void Mark(LinkJournal j, string step, Action save)
+    {
+        j.Step = step;
+        j.UpdatedUtc = DateTime.UtcNow;
+        save();
+    }
+
+    private static List<Guid> LinkIds(Video v)
+        => v.LinkedAlternateVersions.Select(l => l.ItemId).OfType<Guid>().Where(g => g != Guid.Empty).ToList();
+
+    private static LinkedChild[] ToLinks(IEnumerable<Guid> ids)
+        => ids.Select(id => new LinkedChild { ItemId = id, Type = LinkedChildType.LinkedAlternateVersion }).ToArray();
 
     private static void CopyProviderIds(BaseItem from, BaseItem to)
     {
