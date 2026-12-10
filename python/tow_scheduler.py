@@ -17,6 +17,7 @@
 """
 
 import argparse
+import contextlib
 import copy
 import hashlib
 import json
@@ -193,6 +194,8 @@ CREATE TABLE IF NOT EXISTS grants (
     token TEXT PRIMARY KEY,
     job_id TEXT NOT NULL,
     worker_job_id TEXT NOT NULL,
+    dispatch_n INTEGER NOT NULL DEFAULT 0,
+    sent INTEGER NOT NULL DEFAULT 0,
     source_path TEXT NOT NULL,
     out_dir TEXT NOT NULL,
     basename TEXT NOT NULL,
@@ -308,13 +311,30 @@ class Scheduler:
 
     # ---------------------------------------------------------- 文件端口（http 方式）
 
+    # 授权有效 = 没收回，且它那次派发仍是这个任务当前的派发：已派出（running / verifying 且 worker_job_id 一致），
+    # 或正在派（queued、派发编号就是这次、还没派完 —— 手机收到请求可能比本服务记下 running 更早开始读原片）。
+    # 取消、失联换机、失败重排都会改任务状态或 worker_job_id（重排后 sent=1 的授权不再算「正在派」），授权随即失效，不等下一轮收回
+    _LIVE_GRANT = ("SELECT g.* FROM grants g JOIN jobs j ON j.id = g.job_id "
+                   "WHERE g.token=? AND g.revoked IS NULL AND ("
+                   "(j.state IN ('running','verifying') AND j.worker_job_id = g.worker_job_id) "
+                   "OR (j.state = 'queued' AND j.dispatches = g.dispatch_n AND g.sent = 0))")
+
     def grant_lookup(self, token):
-        rows = self.store.q("SELECT * FROM grants WHERE token=? AND revoked IS NULL", (token,))
+        rows = self.store.q(self._LIVE_GRANT, (token,))
         if not rows:
             return None
         r = rows[0]
         return {"source_path": r["source_path"], "out_dir": r["out_dir"], "basename": r["basename"],
                 "subtitles": json.loads(r["subtitles"])}
+
+    @contextlib.contextmanager
+    def grant_publish_guard(self, token):
+        """发布和撤销互斥：在库锁里再查一次授权，放文件和登记提交也在锁里做完。
+        任务状态（取消、换机、重排）都在同一把锁里改，所以要么发布在先（成品算这次派发的），要么撤销在先（只清暂存）。"""
+        with self.store.lock:
+            if not self.store.q(self._LIVE_GRANT, (token,)):
+                raise tow_files.GrantRevoked()
+            yield
 
     def grant_commit(self, token, name, path, size, sha):
         with self.store.lock:
@@ -632,9 +652,10 @@ class Scheduler:
             return None
         subs = list_sidecars(src) if req["target"]["subtitles"]["mode"] != "drop" else []
         token = tow_files.new_token()
-        self.store.x("INSERT INTO grants (token, job_id, worker_job_id, source_path, out_dir, basename, subtitles, created) "
-                     "VALUES (?,?,?,?,?,?,?,?)",
-                     (token, r["id"], wreq["id"], src, out_dir, req["output"]["basename"], json.dumps(subs, ensure_ascii=False), time.time()))
+        self.store.x("INSERT INTO grants (token, job_id, worker_job_id, dispatch_n, source_path, out_dir, basename, subtitles, created) "
+                     "VALUES (?,?,?,?,?,?,?,?,?)",
+                     (token, r["id"], wreq["id"], int(r["dispatches"]) + 1, src, out_dir, req["output"]["basename"],
+                      json.dumps(subs, ensure_ascii=False), time.time()))
         base = files["base_url"].rstrip("/") + "/files/v1/" + token + "/"
         source = {"uri": base + "source", "name": posixpath.basename(src)}
         if "size_bytes" in req["source"]:
@@ -665,8 +686,11 @@ class Scheduler:
                 return "failed"
         self.store.x("UPDATE jobs SET dispatches=? WHERE id=?", (n, r["id"]))
         outcome = self._submit_to(w, r, wreq, name, now)
-        if outcome != "sent" and token:
-            self.store.x("UPDATE grants SET revoked=? WHERE token=?", (time.time(), token))
+        if token:
+            if outcome == "sent":
+                self.store.x("UPDATE grants SET sent=1 WHERE token=?", (token,))
+            else:
+                self.store.x("UPDATE grants SET revoked=? WHERE token=?", (time.time(), token))
         return outcome
 
     def _submit_to(self, w, r, wreq, name, now):
@@ -721,7 +745,8 @@ def start(cfg, tokens=None):
     files = cfg["files"]
     if files.get("enabled"):
         sched.files_srv = tow_files.start_file_server(sched.grant_lookup, files["listen"], int(files["port"]),
-                                                      on_commit=sched.grant_commit, space_margin=files["space_margin_bytes"])
+                                                      on_commit=sched.grant_commit, space_margin=files["space_margin_bytes"],
+                                                      publish_guard=sched.grant_publish_guard)
     sched.refresh_health(time.time(), force=True)
     threading.Thread(target=sched.run_forever, name="tow-dispatch", daemon=True).start()
     if tokens is None:

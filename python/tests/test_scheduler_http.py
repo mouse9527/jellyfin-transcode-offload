@@ -1,5 +1,6 @@
 """调度服务 + http 存储方式的 worker：一次性授权、原片 HTTP 源、外挂字幕、成品上传落盘、授权收回、没收到成品不认成功。"""
 
+import json
 import os
 import shutil
 import socket
@@ -164,6 +165,68 @@ class HttpWorkers(unittest.TestCase):
         job = self.env.wait("h-2", lambda j: (j.get("error") or {}).get("code") == "upload_failed")
         self.assertNotEqual(job["state"], "succeeded")
         self.env.client.cancel("h-2")
+
+    def _running_upload_url(self, job_id):
+        for f in self.fakes():
+            f.skip_upload = True          # 假手机不自己传，测试手动传
+        self.submit(sf.request(job_id, slow=True))
+        self.env.wait(job_id, lambda j: j["state"] == "running")
+        sent = [s for f in self.fakes() for s in f.submits][-1]
+        return sent
+
+    def _tmpfile(self, size=1000):
+        p = os.path.join(self.env.tmp, "up-%s.bin" % tow_files.new_token()[:8])
+        with open(p, "wb") as f:
+            f.write(os.urandom(size))
+        return p
+
+    def test_cancelled_dispatch_cannot_publish(self):
+        sent = self._running_upload_url("h-5")
+        base = sent["output"]["upload"]["url"]
+        sub = sent["output"]["basename"] + ".chs.srt"
+        # 派发还在跑：能传
+        tow_files.upload(tow_files.join(base, sub), self._tmpfile(100))
+        self.assertTrue(os.path.exists(os.path.join(self.movie, sub)))
+        # 取消后：旧的上传地址立即失效（不等下一轮收回），不发布、不登记、不留临时文件
+        self.env.client.cancel("h-5")
+        main = sent["output"]["basename"] + ".mp4"
+        with self.assertRaises(tow_files.TransferError) as cm:
+            tow_files.upload(tow_files.join(base, main), self._tmpfile())
+        self.assertFalse(cm.exception.retryable)
+        self.assertFalse(os.path.exists(os.path.join(self.movie, main)))
+        self.assertEqual([n for n in os.listdir(self.movie) if n.startswith(".")], [])
+        self.assertEqual(tow_files.probe_out(tow_files.join(base, main)), "unknown_grant")
+        committed = [c["name"] for row in self.env.sched.store.q("SELECT committed FROM grants") for c in json.loads(row["committed"])]
+        self.assertEqual(committed, [sub])
+
+    def test_requeued_dispatch_cannot_publish(self):
+        sent = self._running_upload_url("h-6")
+        base = sent["output"]["upload"]["url"]
+        # 模拟失联换机：任务回到 queued、worker_job_id 清空（和 _failed_remote 的重排一样）
+        self.env.sched.store.x("UPDATE jobs SET state='queued', worker_job_id=NULL, assigned_to=NULL, not_before=? WHERE id='h-6'",
+                               (time.time() + 3600,))
+        main = sent["output"]["basename"] + ".mp4"
+        with self.assertRaises(tow_files.TransferError):
+            tow_files.upload(tow_files.join(base, main), self._tmpfile())
+        self.assertFalse(os.path.exists(os.path.join(self.movie, main)))
+        self.env.client.cancel("h-6")
+
+    def test_publish_waits_for_revocation_lock(self):
+        # 发布在库锁里做：撤销（改任务状态）拿不到锁就得等发布做完，反之亦然
+        sent = self._running_upload_url("h-7")
+        token = sent["source"]["uri"].split("/files/v1/")[1].split("/")[0]
+        done = []
+        with self.env.sched.grant_publish_guard(token):
+            t = threading.Thread(target=lambda: done.append(self.env.sched.store.x(
+                "UPDATE jobs SET state='cancelled' WHERE id='h-7'")))
+            t.start()
+            t.join(0.3)
+            self.assertEqual(done, [], "撤销要等发布做完")
+        t.join(5)
+        self.assertEqual(done, [1])
+        with self.assertRaises(tow_files.GrantRevoked):
+            with self.env.sched.grant_publish_guard(token):
+                pass
 
     def test_caller_cannot_choose_storage(self):
         req = sf.request("h-3")
