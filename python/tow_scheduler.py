@@ -265,15 +265,25 @@ class Store:
 
     @contextlib.contextmanager
     def transaction(self):
-        """几条写入要么都生效、要么都不生效。整段持有库锁（别的线程的读写等它结束），出异常就回滚。不支持嵌套。"""
+        """几条写入要么都生效、要么都不生效。整段持有库锁（别的线程的读写等它结束），出异常就回滚。不支持嵌套。
+        COMMIT 也在异常处理里：提交失败（例如 SQLITE_BUSY）时 SQLite 会把事务留着，必须在放锁之前回滚，
+        否则这条共享连接一直停在没提交的事务里——之后别的写入（例如 drain 开关）会混进这笔事务，重启后跟着丢。"""
         with self.lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 yield
+                self.db.execute("COMMIT")
             except BaseException:
-                self.db.execute("ROLLBACK")
+                self._rollback_quietly()
                 raise
-            self.db.execute("COMMIT")
+
+    def _rollback_quietly(self):
+        if not self.db.in_transaction:
+            return
+        try:
+            self.db.execute("ROLLBACK")
+        except sqlite3.Error as e:   # 回滚本身也失败：记下来，抛出原来的错误
+            tow_api.log("回滚失败：%r" % e)
 
 
 def _j(v):

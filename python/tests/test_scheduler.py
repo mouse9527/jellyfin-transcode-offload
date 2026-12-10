@@ -1,7 +1,10 @@
 """调度服务：路径映射、每台并发 1、换机重试、计次规则、离线降级、失联、持久化、暂停、优先级。"""
 
 import json
+import os
+import shutil
 import sqlite3
+import tempfile
 import time
 import unittest
 
@@ -237,6 +240,69 @@ class Exhausted(unittest.TestCase):
         job = self.env.wait("t-1", lambda j: j["state"] in TERMINAL)
         self.assertEqual(job["state"], "succeeded", job)
         self.assertEqual(job["attempts"], 3)
+
+
+class _FlakyCommit:
+    """包一层连接：前 fail 次 COMMIT 直接报错、不真正提交，事务留在连接上（和 SQLite 遇到 SQLITE_BUSY 时一样）。"""
+
+    def __init__(self, db, fail=1):
+        self._db = db
+        self.fail = fail
+
+    def execute(self, sql, *args):
+        if sql == "COMMIT" and self.fail:
+            self.fail -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return self._db.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+class StoreTransaction(unittest.TestCase):
+    """COMMIT 失败（复审 PR #8）：回滚、放锁后连接不能还停在事务里，下一笔事务和普通写入照常。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="tow-tx-")
+        self.path = os.path.join(self.dir, "s.sqlite3")
+        self.store = tow_scheduler.Store(self.path)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def committed(self, key):
+        # 另开一条连接看：只有真正提交了的才看得到
+        db = sqlite3.connect(self.path)
+        try:
+            return db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        finally:
+            db.close()
+
+    def test_commit_failure_rolls_back_and_next_transaction_works(self):
+        real = self.store.db
+        self.store.db = _FlakyCommit(real)
+        with self.assertRaises(sqlite3.OperationalError):
+            with self.store.transaction():
+                self.store.x("INSERT INTO settings (key, value) VALUES ('a', '1')")
+        self.assertFalse(real.in_transaction, "提交失败后要回滚，不能还停在事务里")
+        self.assertIsNone(self.committed("a"))
+        self.assertEqual(self.store.q("SELECT * FROM settings WHERE key='a'"), [])
+        # 下一笔事务能开、能提交（不会报「事务已开启」）
+        with self.store.transaction():
+            self.store.x("INSERT INTO settings (key, value) VALUES ('b', '2')")
+        self.assertEqual(tuple(self.committed("b")), ("2",))
+        # 事务之外的普通写入（例如 drain 开关）是自动提交的，不会混进没提交的事务
+        self.store.x("INSERT INTO settings (key, value) VALUES ('drain', '{}')")
+        self.assertFalse(real.in_transaction)
+        self.assertEqual(tuple(self.committed("drain")), ("{}",))
+
+    def test_exception_inside_rolls_back(self):
+        with self.assertRaises(RuntimeError):
+            with self.store.transaction():
+                self.store.x("INSERT INTO settings (key, value) VALUES ('c', '3')")
+                raise RuntimeError("boom")
+        self.assertFalse(self.store.db.in_transaction)
+        self.assertIsNone(self.committed("c"))
 
 
 class AlwaysHotFake(fake_backend.FakeBackend):
