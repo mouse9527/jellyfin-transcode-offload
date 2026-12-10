@@ -79,6 +79,12 @@ public sealed class JobProgress
     [JsonPropertyName("speed")] public double? Speed { get; set; }
     [JsonPropertyName("out_time_s")] public double? OutTimeSeconds { get; set; }
     [JsonPropertyName("eta_s")] public double? EtaSeconds { get; set; }
+    /// <summary>可选：encoding / verifying / uploading（手机传回成品时是 uploading）。</summary>
+    [JsonPropertyName("phase")] public string? Phase { get; set; }
+    /// <summary>可选：温控档位 none / reduced / paused（暂停时任务仍是 running）。</summary>
+    [JsonPropertyName("throttle")] public string? Throttle { get; set; }
+    [JsonPropertyName("paused_s")] public double? PausedSeconds { get; set; }
+    [JsonPropertyName("upload_percent")] public double? UploadPercent { get; set; }
 }
 
 public sealed class Sidecar
@@ -147,6 +153,20 @@ public sealed class WorkerStatus
     [JsonPropertyName("health_reasons")] public List<string> HealthReasons { get; set; } = new();
     [JsonPropertyName("last_seen_at")] public string? LastSeenAt { get; set; }
     [JsonPropertyName("job_id")] public string? JobId { get; set; }
+    [JsonPropertyName("ffmpeg_version")] public string? FfmpegVersion { get; set; }
+    [JsonPropertyName("device")] public DeviceStatus? Device { get; set; }
+}
+
+/// <summary>手机的设备状态（温度、电量、充电、温控档位）；读不到的项为 null。只用于显示。</summary>
+public sealed class DeviceStatus
+{
+    [JsonPropertyName("battery_temp_c")] public double? BatteryTempC { get; set; }
+    [JsonPropertyName("battery_level")] public int? BatteryLevel { get; set; }
+    [JsonPropertyName("charging")] public bool? Charging { get; set; }
+    [JsonPropertyName("cpu_temp_c")] public double? CpuTempC { get; set; }
+    [JsonPropertyName("thermal_status")] public int? ThermalStatus { get; set; }
+    [JsonPropertyName("throttle")] public string? Throttle { get; set; }
+    [JsonPropertyName("updated_at")] public string? UpdatedAt { get; set; }
 }
 
 public static class ApiJson

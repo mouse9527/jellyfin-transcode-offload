@@ -31,6 +31,10 @@ public static class JobStateMachine
         e.Percent = remote.Progress?.Percent;
         e.Speed = remote.Progress?.Speed;
         e.EtaSeconds = remote.Progress?.EtaSeconds;
+        e.Phase = remote.Progress?.Phase;
+        e.Throttle = remote.Progress?.Throttle;
+        e.PausedSeconds = remote.Progress?.PausedSeconds;
+        e.UploadPercent = remote.Progress?.UploadPercent;
         e.UpdatedUtc = now;
         e.ResubmitSameId = false;
         switch (remote.State)
@@ -134,7 +138,8 @@ public static class JobStateMachine
         e.CancelRequested = false;
         e.State = EntryState.Submitted;
         e.RemoteState = null;
-        e.Percent = e.Speed = e.EtaSeconds = null;
+        e.Percent = e.Speed = e.EtaSeconds = e.PausedSeconds = e.UploadPercent = null;
+        e.Phase = e.Throttle = null;
         e.NextActionUtc = null;
         e.UpdatedUtc = now;
     }

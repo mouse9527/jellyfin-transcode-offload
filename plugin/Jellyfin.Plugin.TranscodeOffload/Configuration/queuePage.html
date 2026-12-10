@@ -55,6 +55,10 @@
                 if (e.Percent != null) { detail += ' ' + e.Percent.toFixed(1) + '%'; }
                 if (e.Speed != null) { detail += ' ' + e.Speed.toFixed(2) + '×'; }
                 if (e.EtaSeconds != null) { detail += ' 剩 ' + Math.round(e.EtaSeconds / 60) + ' 分'; }
+                if (e.Phase === 'uploading') { detail += ' · 传回中' + (e.UploadPercent != null ? ' ' + e.UploadPercent.toFixed(1) + '%' : ''); }
+                if (e.Throttle === 'reduced') { detail += ' · 温控降速'; }
+                if (e.Throttle === 'paused') { detail += ' · 温控暂停'; }
+                if (e.PausedSeconds) { detail += '（累计暂停 ' + Math.round(e.PausedSeconds / 60) + ' 分）'; }
                 if (e.AssignedTo) { detail += ' · ' + e.AssignedTo; }
             }
             if (e.State === 'RetryWait' && e.NextActionUtc) { detail += ' · ' + when(e.NextActionUtc) + ' 重试'; }
@@ -90,7 +94,19 @@
                 page.querySelector('#summary').textContent = '读不到队列' + (e && e.status ? '（HTTP ' + e.status + '）' : '');
             });
             api('GET', 'Service').then(function (c) {
-                var w = (c.workers || []).map(function (x) { return x.name + (x.accepting ? '' : '（' + (x.health_reasons || []).join('、') + '）'); });
+                var w = (c.workers || []).map(function (x) {
+                    var s = x.name + (x.accepting ? '' : '（' + (x.health_reasons || []).join('、') + '）');
+                    var d = x.device;
+                    if (d) {
+                        var parts = [];
+                        if (d.battery_temp_c != null) { parts.push('电池 ' + d.battery_temp_c.toFixed(1) + '℃'); }
+                        if (d.cpu_temp_c != null) { parts.push('CPU ' + d.cpu_temp_c.toFixed(0) + '℃'); }
+                        if (d.battery_level != null) { parts.push('电量 ' + d.battery_level + '%' + (d.charging ? ' 充电中' : (d.charging === false ? ' 未充电' : ''))); }
+                        if (d.throttle && d.throttle !== 'none') { parts.push(d.throttle === 'paused' ? '温控暂停' : '温控降速'); }
+                        if (parts.length) { s += ' [' + parts.join('，') + ']'; }
+                    }
+                    return s;
+                });
                 page.querySelector('#service').textContent = '转码服务：' + (c.healthy ? '健康' : '不健康') + '，在转 ' + c.running + '，排队 ' + c.queued + (w.length ? '；' + w.join('，') : '');
             }, function () {
                 page.querySelector('#service').textContent = '转码服务：连不上';

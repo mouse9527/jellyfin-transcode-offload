@@ -21,6 +21,24 @@ public class JobStateMachineTests
     }
 
     [Fact]
+    public void RecordsThermalAndUploadProgressAndClearsWhenAbsent()
+    {
+        var e = Build.Entry();
+        var remote = Remote("verifying");
+        remote.Progress = new JobProgress { Percent = 100, Phase = "uploading", Throttle = "paused", PausedSeconds = 120, UploadPercent = 37.5 };
+        JobStateMachine.ApplyRemote(e, remote, Now, 2);
+        Assert.Equal(EntryState.Submitted, e.State);
+        Assert.Equal("uploading", e.Phase);
+        Assert.Equal("paused", e.Throttle);
+        Assert.Equal(120.0, e.PausedSeconds);
+        Assert.Equal(37.5, e.UploadPercent);
+
+        JobStateMachine.ApplyRemote(e, Remote("running"), Now, 2);
+        Assert.Null(e.Phase);
+        Assert.Null(e.UploadPercent);
+    }
+
+    [Fact]
     public void SucceededGoesToVerifyingWithNotes()
     {
         var e = Build.Entry();

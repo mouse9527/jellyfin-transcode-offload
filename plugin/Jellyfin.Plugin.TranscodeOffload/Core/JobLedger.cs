@@ -44,6 +44,10 @@ public sealed class LedgerEntry
     public double? Percent { get; set; }
     public double? Speed { get; set; }
     public double? EtaSeconds { get; set; }
+    public string? Phase { get; set; }
+    public string? Throttle { get; set; }
+    public double? PausedSeconds { get; set; }
+    public double? UploadPercent { get; set; }
     public string? AssignedTo { get; set; }
     public string? ErrorCode { get; set; }
     public string? ErrorMessage { get; set; }
