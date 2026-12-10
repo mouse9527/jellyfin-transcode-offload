@@ -44,6 +44,8 @@ DEFAULT_CONFIG = {
     "admin_token_env": "TOW_ADMIN_TOKEN",
     "admin_token_file": None,
     "drain_retry_after_s": 600,
+    # 待取消的旧任务：取消请求发出后改用 GET 核对，隔这么久还没停就再发一次取消
+    "orphan_recancel_s": 120.0,
     "db": "/state/scheduler.sqlite3",
     "workers": [],
     "path_map": [],
@@ -216,6 +218,13 @@ CREATE TABLE IF NOT EXISTS orphans (
     worker_job_id TEXT NOT NULL,
     PRIMARY KEY (worker, worker_job_id)
 );
+CREATE TABLE IF NOT EXISTS pending_dispatches (
+    worker_job_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    worker TEXT NOT NULL,
+    dispatch_n INTEGER NOT NULL,
+    created REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -304,8 +313,10 @@ class Scheduler:
         self.stop_event = threading.Event()
         self.kick = threading.Event()
         self.files_srv = None
-        # 正在派的任务（已经决定派、worker 的提交还没返回）；和 drain 开关一样只在库锁里读写
+        # 本进程里正在派的 worker 任务 id（已经决定派、worker 的提交还没返回）；和 drain 开关一样只在库锁里读写。
+        # 同时记在库里的 pending_dispatches：进程在派发途中退出（Pod 重启）时留下的记录，启动后逐条向 worker 核对
         self.inflight = set()
+        self._cancel_sent = {}
         rows = self.store.q("SELECT value FROM settings WHERE key='drain'")
         self.drain = json.loads(rows[0]["value"]) if rows else None
         if self.drain:
@@ -367,6 +378,7 @@ class Scheduler:
         """派发已经结束的授权收回；收回超过一天的删掉。"""
         active = {r["worker_job_id"] for r in self.store.q(
             "SELECT worker_job_id FROM jobs WHERE state IN ('running','verifying') AND worker_job_id IS NOT NULL")}
+        active |= {r["worker_job_id"] for r in self.store.q("SELECT worker_job_id FROM pending_dispatches")}   # 还没核对完的派发
         for r in self.store.q("SELECT token, worker_job_id FROM grants WHERE revoked IS NULL"):
             if r["worker_job_id"] not in active:
                 self.store.x("UPDATE grants SET revoked=? WHERE token=?", (now, r["token"]))
@@ -470,8 +482,11 @@ class Scheduler:
         self.store.x("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
         if r["state"] in ACTIVE and r["assigned_to"] in self.workers:
             try:
-                self.workers[r["assigned_to"]].client.cancel(r["worker_job_id"])
-            except (tow_api.ClientError, OSError) as e:
+                remote = self.workers[r["assigned_to"]].client.cancel(r["worker_job_id"])
+                if (remote or {}).get("state") not in tow_api.TERMINAL_STATES:
+                    # worker 收到了取消但还没停下来（它最多等 30 秒就返回）：记成待取消，确认停下之前不算空闲
+                    self.store.x("INSERT OR IGNORE INTO orphans VALUES (?,?)", (r["assigned_to"], r["worker_job_id"]))
+            except (tow_api.ClientError, OSError, ValueError) as e:
                 if not (isinstance(e, tow_api.ClientError) and e.status == 404):
                     self.store.x("INSERT OR IGNORE INTO orphans VALUES (?,?)", (r["assigned_to"], r["worker_job_id"]))
         now = tow_api.utc_now()
@@ -500,17 +515,20 @@ class Scheduler:
         return status
 
     def drain_status(self):
-        """idle = 没有已派出没结束的任务（running / verifying）、没有正在派的、没有正在写存储的上传、
-        没有「待取消」的直挂存储（path）worker 旧任务。http 方式 worker 的待取消旧任务不算：它的授权已经失效，碰不到存储。"""
+        """idle = 以下都为 0：
+        - running：已派出没结束的任务（running / verifying）；
+        - dispatching：发出了、结果还没确认的派发（本进程正在派的，加上重启前留下、还没向 worker 核对的）；
+        - uploads_in_progress：文件端口正在写存储的上传；
+        - orphans：worker 上待取消的旧任务（失联换机、取消还没停下、派发结果不明），要 worker 确认已到终态或没有这个任务才移除。"""
         with self.store.lock:
             active = self.store.q("SELECT id, state, assigned_to FROM jobs WHERE state IN ('running','verifying') ORDER BY id")
             queued = self.store.q("SELECT COUNT(*) AS n FROM jobs WHERE state='queued'")[0]["n"]
             orphans = self.store.q("SELECT worker, worker_job_id FROM orphans ORDER BY worker, worker_job_id")
-            dispatching = len(self.inflight)
+            pending = {r["worker_job_id"] for r in self.store.q("SELECT worker_job_id FROM pending_dispatches")}
+            dispatching = len(pending | self.inflight)
             drain = self.drain
         uploads = self.files_srv.active_uploads() if self.files_srv is not None else 0
-        blocking = [o for o in orphans if o["worker"] in self.workers and self.workers[o["worker"]].storage != "http"]
-        idle = not active and dispatching == 0 and uploads == 0 and not blocking
+        idle = not active and dispatching == 0 and uploads == 0 and not orphans
         return {
             "draining": drain is not None,
             "since": drain["since"] if drain else None,
@@ -522,7 +540,6 @@ class Scheduler:
             "uploads_in_progress": uploads,
             "queued": int(queued),
             "orphans": len(orphans),
-            "blocking_orphans": len(blocking),
             "active_jobs": [{"id": r["id"], "state": r["state"], "assigned_to": r["assigned_to"]} for r in active],
         }
 
@@ -540,6 +557,7 @@ class Scheduler:
     def tick(self, now=None):
         now = now or time.time()
         self.refresh_health(now)
+        self.reconcile_pending(now)
         self.track(now)
         self.revoke_grants(now)
         self.cancel_orphans()
@@ -674,20 +692,83 @@ class Scheduler:
                 return None
         return out
 
-    def cancel_orphans(self):
+    def reconcile_pending(self, now):
+        """重启前留下的派发记录（发出了、没来得及记下结果）：逐条问 worker。
+        - worker 没有这个任务（404）→ 没派出去，删记录、收回授权；
+        - worker 有，任务还是这次派发（排队、编号一致、没被取消）→ 接管：记成 running，后面照常跟踪（包括已经跑完的）；
+        - worker 有，但任务已经变了（被取消、重排）→ 还没结束的记成待取消；
+        - 问不到（离线、出错）→ 记成待取消（确认之前不算空闲），任务本身放回可派状态，收回授权。"""
+        with self.store.lock:
+            rows = [p for p in self.store.q("SELECT * FROM pending_dispatches") if p["worker_job_id"] not in self.inflight]
+        for p in rows:
+            wid, name = p["worker_job_id"], p["worker"]
+            jobs = self.store.q("SELECT * FROM jobs WHERE id=?", (p["job_id"],))
+            job = jobs[0] if jobs else None
+            if job is not None and job["state"] in ACTIVE and job["worker_job_id"] == wid:
+                self._drop_pending(wid)        # 结果其实已经记下了
+                continue
+            w = self.workers.get(name)
+            remote = None
+            known = True
+            if w is not None:
+                try:
+                    remote = w.client.get(wid)
+                except tow_api.ClientError as e:
+                    known = e.status == 404
+                except (OSError, ValueError):
+                    known = False
+            adopted = False
+            with self.store.lock:
+                if not known:
+                    self.store.x("INSERT OR IGNORE INTO orphans VALUES (?,?)", (name, wid))
+                    tow_api.log("派发 %s 结果不明（问不到 %s），记成待取消" % (wid, name))
+                elif remote is not None:
+                    ts = tow_api.utc_now()
+                    adopted = bool(self.store.x(
+                        "UPDATE jobs SET state='running', assigned_to=?, worker_job_id=?, started_at=COALESCE(started_at, ?), "
+                        "updated_at=?, last_seen=? WHERE id=? AND state='queued' AND dispatches=? AND cancel_requested=0",
+                        (name, wid, ts, ts, now, p["job_id"], int(p["dispatch_n"]))))
+                    if adopted:
+                        self.store.x("UPDATE grants SET sent=1 WHERE worker_job_id=?", (wid,))
+                        tow_api.log("接管重启前派出的 %s（%s）" % (wid, name))
+                    elif remote.get("state") not in tow_api.TERMINAL_STATES:
+                        self.store.x("INSERT OR IGNORE INTO orphans VALUES (?,?)", (name, wid))
+                if not adopted:
+                    self.store.x("UPDATE grants SET revoked=? WHERE worker_job_id=? AND revoked IS NULL", (time.time(), wid))
+                self._drop_pending(wid)
+
+    def _drop_pending(self, wid):
+        self.store.x("DELETE FROM pending_dispatches WHERE worker_job_id=?", (wid,))
+
+    def cancel_orphans(self, now=None):
+        """待取消的旧任务：先发一次取消，之后用 GET 核对；worker 确认已到终态或没有这个任务（404）才移除。
+        worker 取消时最多等 30 秒就返回，返回时可能还在跑，所以不能以「取消请求成功」为准。
+        worker 已经从配置里去掉的直接移除（人工处置的出口，见 SCHEDULER.md）。"""
+        now = now or time.time()
         for r in self.store.q("SELECT * FROM orphans"):
+            key = (r["worker"], r["worker_job_id"])
             w = self.workers.get(r["worker"])
             if w is None:
-                self.store.x("DELETE FROM orphans WHERE worker=? AND worker_job_id=?", (r["worker"], r["worker_job_id"]))
+                self.store.x("DELETE FROM orphans WHERE worker=? AND worker_job_id=?", key)
+                self._cancel_sent.pop(key, None)
                 continue
             try:
-                w.client.cancel(r["worker_job_id"])
+                sent = self._cancel_sent.get(key)
+                if sent is None or now - sent >= float(self.cfg["orphan_recancel_s"]):
+                    self._cancel_sent[key] = now
+                    remote = w.client.cancel(r["worker_job_id"])
+                else:
+                    remote = w.client.get(r["worker_job_id"])
             except tow_api.ClientError as e:
                 if e.status != 404:
                     continue
+                remote = None
             except (OSError, ValueError):
                 continue
-            self.store.x("DELETE FROM orphans WHERE worker=? AND worker_job_id=?", (r["worker"], r["worker_job_id"]))
+            if remote is not None and remote.get("state") not in tow_api.TERMINAL_STATES:
+                continue                      # 还没停下，下一轮再看
+            self.store.x("DELETE FROM orphans WHERE worker=? AND worker_job_id=?", key)
+            self._cancel_sent.pop(key, None)
 
     def dispatch(self, now):
         if self.drain is not None or self.cfg.get("paused") or not in_windows(self.cfg["dispatch_windows"], time.localtime(now)):
@@ -746,15 +827,20 @@ class Scheduler:
     def _send(self, r, req, name, now):
         # 派之前在库锁里再看一次 drain，同时登记「正在派」：drain 打开之后不会再开始新的派发，
         # 打开前已经开始的那一次算在 dispatching 里（不算空闲），派完变成 running 或回到排队
+        # 派发记录同时写库（pending_dispatches）：进程在派发途中退出时，重启后据此向 worker 核对，核对完之前不算空闲
+        wid = worker_job_id(r["id"], int(r["dispatches"]) + 1)
         with self.store.lock:
             if self.drain is not None:
                 return "drained"
-            self.inflight.add(r["id"])
+            self.store.x("INSERT OR REPLACE INTO pending_dispatches (worker_job_id, job_id, worker, dispatch_n, created) VALUES (?,?,?,?,?)",
+                         (wid, r["id"], name, int(r["dispatches"]) + 1, time.time()))
+            self.inflight.add(wid)
         try:
             return self._send_unlocked(r, req, name, now)
         finally:
             with self.store.lock:
-                self.inflight.discard(r["id"])
+                self._drop_pending(wid)
+                self.inflight.discard(wid)
 
     def _send_unlocked(self, r, req, name, now):
         w = self.workers[name]
@@ -796,9 +882,14 @@ class Scheduler:
                 excluded = json.loads(r["excluded"] or "[]") + [name]
                 self.store.x("UPDATE jobs SET excluded=? WHERE id=?", (json.dumps(excluded), r["id"]))
                 return "retry"
+            if e.status >= 500:
+                # 服务端出错：不能确定 worker 没建这个任务，记成待取消（确认之前不算空闲）
+                self.store.x("INSERT OR IGNORE INTO orphans VALUES (?,?)", (name, wreq["id"]))
             self._fail_queued(r, e.code or "internal", "worker %s 拒绝：%s" % (name, (e.body or {}).get("error", {}).get("message")))
             return "failed"
         except (OSError, ValueError) as e:
+            # 超时、断线：worker 可能已经收下了。任务留在排队里可以换机，worker 上那份记成待取消，确认之前不算空闲
+            self.store.x("INSERT OR IGNORE INTO orphans VALUES (?,?)", (name, wreq["id"]))
             w.healthy = w.accepting = False
             w.reasons = ["unreachable:%s" % type(e).__name__]
             return "down"

@@ -9,7 +9,7 @@
 | 健康检查 | 每 `health_s`（60s）`GET /v1/capabilities`；能力声明存库，手机离线时仍按上次的能力判断 422 |
 | 选机 | 能做这个目标的空闲 worker 里，优先没在这部片上失败过的；只剩失败过的也派（单台降级）；都离线就排队 |
 | 重试 | worker 报可重试失败就重新排队、换机；`ffmpeg_failed` / `verify_failed` 等计次数（`max_attempts`=3），`thermal`、`preempted`、`worker_lost`、`worker_restarted`、`busy`、`output_busy`、`no_space` 不计；不可重试的直接失败 |
-| 失联 | 跑着的任务 `lost_after_s`（15 分钟）查不到就重新排队，旧任务记进「待取消」，worker 回来后先 `DELETE` 掉再派新活 |
+| 失联 | 跑着的任务 `lost_after_s`（15 分钟）查不到就重新排队，旧任务记进「待取消」，worker 回来后先 `DELETE` 掉、确认停下（终态或 404）再派新活。派发超时 / 断线 / 5xx（结果不明）同样记进「待取消」 |
 | 存储方式 | 按 worker 配置 `storage`：`path`（worker 自己挂 NAS，走下一行的路径映射）或 `http`（worker 不挂 NAS，见下面「http 存储方式」）。worker 能力里没有对应的 `storage.source` 就判不健康（`storage_mismatch:<方式>`）。调用方只能用 `source.path` / `output.directory`，传 `uri` / `upload` 回 422 |
 | 设备状态 | worker 能力里的 `device`（电池 / CPU 温度、电量、充电、温控档位）和 `ffmpeg_version` 原样转进 `capabilities.workers[]`，插件队列页显示 |
 | 路径映射 | `path_map` 最长前缀：`/media/videostation` ↔ `/mnt/nas/VideoStation`（可按 worker 覆盖）；`..` 跳出映射目录的路径拒绝；映射不了 400 `path_not_mapped` |
@@ -17,7 +17,7 @@
 | 暂停 / 时间窗 | 配置 `paused: true` 只排队不派（改了要重启，也不挡提交）；`dispatch_windows: ["00:00-08:00"]` 只在窗口内派（本地时间，容器 `TZ=Asia/Shanghai`） |
 | drain（暂停接单） | 管理接口运行中切换：不接新提交（503 `draining`）、不派单、跑着的照常跑完；存库，重启后保持；报是否空闲。见下面「drain」 |
 | 持久化 | SQLite（`/state/scheduler.sqlite3`，local PV，不放 NAS）；重启后接着跟踪 |
-| 取消 | 调用方 `DELETE` → 排队中的直接取消；已派出的同步 `DELETE` worker，连不上就记进「待取消」 |
+| 取消 | 调用方 `DELETE` → 排队中的直接取消；已派出的同步 `DELETE` worker，连不上、或 worker 返回时还没停下就记进「待取消」 |
 
 ## http 存储方式（M-728 之后的默认）
 
@@ -57,51 +57,84 @@ worker 的派发 id 是 `<任务 id>.d<第几次派发>`，`Job.attempts` 是派
 | 接口（管理令牌） | 作用 |
 |---|---|
 | `POST /v1/admin/drain`，可带 `{"reason": "M-724 批 D"}` | 打开。返回之后不会再有新任务入库、不会再开始新的派发（提交和派发在同一把库锁里查 drain）。已经打开时不改起始时间和原因 |
-| `GET /v1/admin/drain` | 状态：`draining`、`since`、`reason`、`idle`、`drained`、`running`、`dispatching`、`uploads_in_progress`、`queued`、`orphans`、`blocking_orphans`、`active_jobs` |
+| `GET /v1/admin/drain` | 状态：`draining`、`since`、`reason`、`idle`、`drained`、`running`、`dispatching`、`uploads_in_progress`、`queued`、`orphans`、`active_jobs` |
 | `DELETE /v1/admin/drain` | 关闭，恢复接单和派单（排队中的任务接着派） |
 
 - 打开期间：新提交回 503 `draining`（`retryable: true`，`Retry-After: 600`，可用 `drain_retry_after_s` 改）；插件把它当「稍后用同一个 id 重交」，不算失败。
   同一个 id、同样请求的重交（插件取回已有任务）照常 200。查询、取消照常。
 - 不派单：排队中的不派；跑着的任务失败后重新排队的也不派；跑着的任务照常跟踪、跑完、写回 NAS。
-- 空闲 `idle` = 没有已派出没结束的任务（running / verifying）、没有正在派的（已决定派、手机还没回应）、文件端口上没有正在写 NAS 的上传、
-  没有直挂 NAS（`storage: path`）的手机上待取消的旧任务。http 方式手机上待取消的旧任务不算：它的授权已经失效，读不了原片也写不进 NAS。
-  `drained` = 打开且空闲。
+- 空闲 `idle` 要下面四项都为 0，**手机上的任务只有在手机确认已到终态、或确认没有这个任务（404）之后才放行**：
+
+  | 字段 | 含义 |
+  |---|---|
+  | `running` | 已派出没结束的任务（running / verifying） |
+  | `dispatching` | 发出了、结果还没确认的派发。每次派发先写库（`pending_dispatches`），手机回应并记账后才删。服务在派发途中重启（手机已接单、还没记下 running）时，这条记录留着，启动后第一轮逐条问手机：有 → 接管成 running 接着跟踪（不重派）；404 → 没派出去，删记录、收回授权；问不到 → 转成待取消（下一行） |
+  | `uploads_in_progress` | 文件端口正在往 NAS 写的上传 |
+  | `orphans` | 手机上待取消的旧任务：失联换机（手机可能还在转）、调用方取消后手机还没停下（worker 收到取消最多等 30 秒就返回）、派发结果不明（超时、断线、5xx）。先发一次取消，之后每轮用 GET 核对（`orphan_recancel_s` 没停再发取消），手机确认终态或 404 才移除。不分存储方式 |
+
+  `drained` = 打开且空闲。手机一直连不上时，`orphans` 不会清零、`drained` 一直是 false——这是故意的；确认手机已经关机或任务已停时，
+  人工处置的出口是把这台手机从 ConfigMap 的 `workers` 里去掉并重启调度服务（drain 状态会保留），它的待取消记录随之移除。
 - 持久化：存在 SQLite 的 `settings` 表，重启后仍是打开的（日志会打一行「drain 仍然打开」）；只有 `DELETE` 才关。
 
 ### 片库整理脚本（M-724）怎么用
 
 调度服务只在集群内（`transcode-offload.media.svc:8080`，NetworkPolicy 只放 Jellyfin）。脚本在 master 上跑，经 port-forward 访问；
 管理令牌放在 Secret `media/transcode-offload-tokens` 的 `admin-token`（部署时新加这个 key，并在 Deployment 里注入成 `TOW_ADMIN_TOKEN`，
-Jellyfin 那边不挂），脚本现读现用，不落盘、不进日志：
+Jellyfin 那边不挂），脚本现读现用，不落盘、不进日志。
+
+**port-forward 绑定的是当时的那个 Pod**：缩容到 0 时它会断，拉起来的是新 Pod，必须重新建立转发并确认能连上，才能继续查状态、取消 drain。
+所以把「建立并验证转发」写成函数，每次要访问调度服务前（第 1 步、拉起之后、中断后的恢复）都调用：
 
 ```sh
-TOW=http://127.0.0.1:18080                 # kubectl --context mouse -n media port-forward deploy/transcode-offload 18080:8080
-AUTH="Authorization: Bearer $(kubectl --context mouse -n media get secret transcode-offload-tokens -o jsonpath='{.data.admin-token}' | base64 -d)"
+K="kubectl --context mouse -n media"
+PORT=18080
+TOW=http://127.0.0.1:$PORT
+AUTH="Authorization: Bearer $($K get secret transcode-offload-tokens -o jsonpath='{.data.admin-token}' | base64 -d)"
 
-# 1. 打开 drain（幂等）。返回 200 且 draining=true 才继续；404 = 线上版本没有管理接口或没配管理令牌 → 停下，什么都不动
+pf_up() {    # 结束旧转发 → 等 Deployment READY → 对当前 Pod 建转发 → 用管理接口验证；任何一步不成就返回非零
+  [ -n "${PF_PID:-}" ] && kill "$PF_PID" 2>/dev/null; wait "${PF_PID:-}" 2>/dev/null; PF_PID=
+  $K rollout status deploy/transcode-offload --timeout=120s || return 1
+  $K port-forward deploy/transcode-offload "$PORT:8080" >/dev/null 2>&1 & PF_PID=$!
+  for _ in $(seq 1 30); do
+    curl -fsS -m 3 -H "$AUTH" "$TOW/v1/admin/drain" >/dev/null 2>&1 && return 0
+    kill -0 "$PF_PID" 2>/dev/null || return 1      # 转发进程退出了
+    sleep 1
+  done
+  return 1
+}
+trap '[ -n "${PF_PID:-}" ] && kill "$PF_PID" 2>/dev/null' EXIT
+
+# 1. 建转发并验证 → 打开 drain（幂等）。返回 200 且 draining=true 才继续；404 = 线上没有管理接口或没配管理令牌 → 停下，什么都不动
+pf_up || exit 1
 curl -fsS -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{"reason":"M-724 批 D"}' "$TOW/v1/admin/drain"
 
-# 2. 轮询到空闲：drained=true（running=0、dispatching=0、uploads_in_progress=0、blocking_orphans=0）
+# 2. 轮询到 .drained == true（running、dispatching、uploads_in_progress、orphans 都为 0；不要求 queued 为 0）
+#    不要自己用「running == 0」判断：正在派（dispatching）和手机上没停下的旧任务（orphans）时 running 也是 0
 #    有任务在跑时要等它转完（4K 一部一个多小时）；超时（例如 3 小时）就停下，不缩容，drain 保持打开，由人决定
-curl -fsS -H "$AUTH" "$TOW/v1/admin/drain"   # 看 .drained
+curl -fsS -H "$AUTH" "$TOW/v1/admin/drain"
 
-# 3. 缩容调度服务（和 downloader 一样按现有 wp_* 流程，留底副本数）→ 做 NAS 整理 → 拉起，等 READY
-# 4. 拉起后再查一次：draining 仍是 true（持久化），drained=true
-# 5. 关闭 drain，恢复接单
+# 3. 缩容调度服务（和 downloader 一样按现有 wp_* 流程，留底副本数）→ 这时转发会断，正常 → 做 NAS 整理 → 拉起
+# 4. 拉起后：pf_up 对新 Pod 重建转发并验证，再查：draining 仍是 true（持久化），drained == true
+pf_up || exit 1
+curl -fsS -H "$AUTH" "$TOW/v1/admin/drain"
+# 5. 关闭 drain，恢复接单；再 GET 一次确认 draining == false
 curl -fsS -X DELETE -H "$AUTH" "$TOW/v1/admin/drain"
 ```
 
 失败时：
-- 第 1 步失败（连不上、401/403/404）：不缩容，什么都不动，报错退出。
-- 第 2 步超时：不缩容；drain **保持打开**（插件那边只是等重试，不算失败），报出 `active_jobs` 交给人决定：等它跑完，或在插件页取消那部片后重跑脚本。
-  如果决定放弃这次整理，执行第 5 步关闭 drain。
-- 第 3 步失败或中途中断：drain 保持打开，调度服务即使被别人拉起也不会接单或派单；按脚本的状态文件重跑 `release` / `rollback` 恢复，
-  恢复完（调度服务 READY）再执行第 5 步。**只要第 5 步没执行，就一直不接单**——这是故意的，宁可多等，不在整理中途开始写 NAS。
-- 第 5 步失败：调度服务一直不接单（插件每 10 分钟重交一次，不算失败），重跑第 5 步即可。脚本退出码非零，提醒人处理。
+- 第 1 步失败（转发建不起来、连不上、401/403/404）：不缩容，什么都不动，报错退出。
+- 第 2 步超时：不缩容；drain **保持打开**（插件那边只是等重试，不算失败），报出 `active_jobs`、`orphans` 交给人决定：等它跑完，
+  或在插件页取消那部片后重跑脚本；`orphans` 不归零通常是某台手机连不上，处置见上面。如果决定放弃这次整理，执行第 5 步关闭 drain（转发还是第 1 步那个，没断）。
+- 第 3 步失败或中途中断：drain 保持打开，调度服务即使被别人拉起也不会接单或派单。恢复路径：按脚本的状态文件重跑 `release` / `rollback`
+  把调度服务拉起 → **`pf_up` 对新 Pod 重建转发并验证**（旧转发早已随旧 Pod 断开，不能复用）→ 查状态确认 `draining=true` →
+  执行第 5 步。**只要第 5 步没执行，就一直不接单**——这是故意的，宁可多等，不在整理中途开始写 NAS。
+- 第 4 步 `pf_up` 失败（新 Pod 没 READY、转发起不来）：不取消 drain，退出码非零，交人处理；人工恢复同样是先 `pf_up` 再第 5 步。
+- 第 5 步失败：调度服务一直不接单（插件每 10 分钟重交一次，不算失败），重跑 `pf_up` 和第 5 步即可。脚本退出码非零，提醒人处理。
 
 drain 挡不住的：直接 `kubectl exec` 进调度服务改库、或手动往 NAS 写文件。手机上的 worker 自己不知道 drain（drain 只在调度服务），
-但手机只能经调度服务的一次性授权读写 NAS，空闲时没有有效授权。
+它只能经调度服务的一次性授权读写 NAS；手机上可能还在跑的任务都算在 `dispatching` / `orphans` 里，确认之前不报空闲。
 
 测试：`tests/test_scheduler_contract.py`（契约测试，后面接两台假手机，含 drain 那组）、`tests/test_scheduler.py`（上表每一行）、
-`tests/test_scheduler_drain.py`（drain：拒绝新提交且不入库、和提交互斥、不派单、跑着的跑完、失败重排后不派、重启后保持、正在派 / 上传 / 待取消旧任务算不空闲、管理令牌）、
+`tests/test_scheduler_drain.py`（drain：拒绝新提交且不入库、和提交互斥、不派单、跑着的跑完、失败重排后不派、重启后保持、正在派 / 上传 / 待取消旧任务算不空闲、
+派发途中重启后接管且不报空闲、重启前留下的派发核对（404 收回授权、问不到转待取消）、取消后手机没停下和手机失联都不算空闲、管理令牌）、
 `tests/test_scheduler_http.py`（http 存储方式：假手机真的走存储协议读原片和字幕、传回成品；没收到成品不认成功；授权收回；调用方不能指定存储）。

@@ -68,7 +68,7 @@ class OpenApiDocument(unittest.TestCase):
 
     def test_drain_schemas(self):
         status = {"draining": True, "since": "2026-12-10T08:00:00Z", "reason": "M-724", "idle": False, "drained": False,
-                  "running": 1, "dispatching": 0, "uploads_in_progress": 0, "queued": 3, "orphans": 0, "blocking_orphans": 0,
+                  "running": 1, "dispatching": 0, "uploads_in_progress": 0, "queued": 3, "orphans": 0,
                   "active_jobs": [{"id": "jf-1", "state": "running", "assigned_to": "mouse-mi-14"}]}
         self.assertEqual(self.schema.validate(status, "DrainStatus"), [])
         bad = dict(status, since="yesterday")

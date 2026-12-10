@@ -460,19 +460,18 @@
       "DrainStatus": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["draining", "since", "reason", "idle", "drained", "running", "dispatching", "uploads_in_progress", "queued", "orphans", "blocking_orphans", "active_jobs"],
+        "required": ["draining", "since", "reason", "idle", "drained", "running", "dispatching", "uploads_in_progress", "queued", "orphans", "active_jobs"],
         "properties": {
           "draining": {"type": "boolean", "description": "drain 是否打开"},
           "since": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/Timestamp"}], "description": "这次 drain 打开的时间（UTC）"},
           "reason": {"type": ["string", "null"]},
-          "idle": {"type": "boolean", "description": "running = 0、dispatching = 0、uploads_in_progress = 0、blocking_orphans = 0（不管 drain 开没开）"},
+          "idle": {"type": "boolean", "description": "running = 0、dispatching = 0、uploads_in_progress = 0、orphans = 0（不管 drain 开没开）"},
           "drained": {"type": "boolean", "description": "draining 且 idle：此刻没有任务在跑，在关闭 drain 之前也不会有新任务开始"},
           "running": {"type": "integer", "minimum": 0, "description": "已派出、没结束的任务（running + verifying）"},
-          "dispatching": {"type": "integer", "minimum": 0, "description": "正在派（已决定派、worker 还没回应）的任务"},
+          "dispatching": {"type": "integer", "minimum": 0, "description": "发出了、结果还没确认的派发：正在派的（worker 还没回应），加上服务重启前留下、还没向 worker 核对的（启动后逐条核对：worker 有就接管成 running，没有就收回授权）"},
           "uploads_in_progress": {"type": "integer", "minimum": 0, "description": "正在往存储写的成品上传（http 存储方式）"},
           "queued": {"type": "integer", "minimum": 0, "description": "排队中的任务（drain 时不派，不影响 idle）"},
-          "orphans": {"type": "integer", "minimum": 0, "description": "待取消的 worker 旧任务"},
-          "blocking_orphans": {"type": "integer", "minimum": 0, "description": "其中直挂存储（path 方式）worker 上的，可能还在写存储，算不空闲；http 方式的授权已失效、碰不到存储，不算"},
+          "orphans": {"type": "integer", "minimum": 0, "description": "worker 上待取消的旧任务（失联换机、取消后还没停下、派发结果不明）；worker 确认已到终态或没有这个任务才移除，之前一律算不空闲"},
           "active_jobs": {
             "type": "array",
             "items": {

@@ -24,8 +24,9 @@
   排队中的任务不再派出（含失败后重新排队的）；已派出的任务照常跑完。`capabilities.accepting = false`，`health_reasons` 里有 `draining`。
 - **调用方**收到 `draining` 要当作「稍后用同一个 id 重交」，不算失败、不计次数。
 - 打开的状态存在实现自己的库里，**重启后保持**（缩容再拉起不会立刻开始接单），要显式 `DELETE` 才恢复。
-- `DrainStatus.idle`：`running`（已派出没结束）= 0、`dispatching`（正在派）= 0、`uploads_in_progress`（正在往存储写的上传）= 0、
-  `blocking_orphans`（直挂存储的 worker 上待取消的旧任务）= 0。`drained` = 打开且空闲：此刻没有任务在动存储，关闭之前也不会有新任务开始。
+- `DrainStatus.idle`：`running`（已派出没结束）= 0、`dispatching`（发出了、结果还没确认的派发，包括服务重启前留下、还没向 worker 核对的）= 0、
+  `uploads_in_progress`（正在往存储写的上传）= 0、`orphans`（worker 上待取消的旧任务：失联、取消后还没停下、派发结果不明）= 0。
+  worker 上的任务要 worker 确认已到终态或没有这个任务（404）才放行。`drained` = 打开且空闲：此刻没有任务在跑或在动存储，关闭之前也不会有新任务开始。
   `queued` 只报告，不影响空闲。`POST` 返回之后不会再有新任务入库或开始派发（和提交、派发用同一把锁）。
 
 ## 错误码
