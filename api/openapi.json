@@ -101,7 +101,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "机器可读。常见值：unauthorized, bad_request, not_found, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, verify_failed, thermal, preempted, worker_lost, worker_restarted, cancelled, internal"
+            "description": "机器可读。常见值：unauthorized, bad_request, not_found, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, source_changed, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, verify_failed, thermal, preempted, worker_lost, worker_restarted, cancelled, internal"
           },
           "message": {"type": "string"},
           "retryable": {"type": "boolean"}

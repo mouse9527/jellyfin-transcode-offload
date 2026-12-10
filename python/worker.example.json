@@ -1,0 +1,28 @@
+{
+  "instance": "mouse-mi-14",
+  "listen": "0.0.0.0",
+  "port": 8765,
+  "token_file": "~/.config/tow/token",
+  "state_dir": "~/.local/state/tow",
+  "allowed_roots": ["/mnt/nas/VideoStation"],
+  "ffmpeg": ["ffmpeg"],
+  "ffprobe": ["ffprobe"],
+  "thermal": {
+    "read_cmd": ["su", "-c", "for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in cpu*|gpu*) cat $z/temp;; esac; done"],
+    "status_cmd": ["su", "-c", "dumpsys thermalservice"],
+    "stop_c": 95,
+    "start_max_c": 75,
+    "poll_s": 10
+  },
+  "mutex": {
+    "name": "mobile_mcp_active",
+    "check_cmd": ["su", "-c", "pgrep -f mobilecli"],
+    "poll_s": 15
+  },
+  "keep_awake": {
+    "start_cmds": [["su", "-c", "echo tow-worker > /sys/power/wake_lock"]],
+    "loop_cmds": [["su", "-c", "input keyevent 224"], ["su", "-c", "am start -n com.termux/.app.TermuxActivity"]],
+    "loop_s": 15,
+    "stop_cmds": [["su", "-c", "echo tow-worker > /sys/power/wake_unlock"]]
+  }
+}

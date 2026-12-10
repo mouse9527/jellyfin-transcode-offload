@@ -1,0 +1,79 @@
+"""假 ffmpeg：fake_ffmpeg.py <ctl.json> <ffmpeg 参数...>
+
+读输入文件里的假 ffprobe JSON，按参数（-profile:v、-level:v、-vf scale、-ac、-f）写出假成品，
+-progress pipe:1 的进度打到 stdout。ctl.json 控制：seconds（总时长）、exit（退出码）、
+level_override（成品 level 整数）、duration_delta（成品时长偏差）、slow_seconds（输入路径含 slow 时）。
+每次调用把参数追加到 ctl.json 同目录的 ffmpeg_calls.jsonl。
+"""
+import json
+import os
+import sys
+import time
+
+ctl_path = sys.argv[1]
+args = sys.argv[2:]
+try:
+    with open(ctl_path, encoding="utf-8") as f:
+        ctl = json.load(f)
+except OSError:
+    ctl = {}
+with open(os.path.join(os.path.dirname(ctl_path), "ffmpeg_calls.jsonl"), "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\n")
+
+
+def arg(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+
+src = arg("-i")
+with open(src, "rb") as f:
+    src_probe = json.loads(f.read()[len(b"FAKEPROBE:"):].decode("utf-8"))
+v = next(s for s in src_probe["streams"] if s["codec_type"] == "video")
+duration = float(src_probe["format"]["duration"])
+
+outputs = []
+i = 0
+while i < len(args):
+    if args[i] == "-f":
+        outputs.append((args[i + 1], args[i + 2]))
+        i += 3
+    else:
+        i += 1
+
+total = float(ctl.get("slow_seconds", 30)) if "slow" in src else float(ctl.get("seconds", 0.3))
+steps = max(1, int(total / 0.05))
+for n in range(steps):
+    t = duration * (n + 1) / steps
+    sys.stdout.write("out_time_us=%d\nspeed=1.70x\nprogress=continue\n" % int(t * 1e6))
+    sys.stdout.flush()
+    time.sleep(total / steps)
+
+if int(ctl.get("exit", 0)) != 0:
+    print("Error: fake encoder failure", file=sys.stderr)
+    sys.exit(int(ctl["exit"]))
+
+w, h = v["width"], v["height"]
+vf = arg("-vf")
+if vf and vf.startswith("scale="):
+    w, h = (int(x) for x in vf[len("scale="):].split(":")[:2])
+level = arg("-level:v", "5.1").lstrip("hm")
+profile = arg("-profile:v")
+out_probe = {
+    "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": str(duration + float(ctl.get("duration_delta", 0)))},
+    "streams": [
+        {"index": 0, "codec_type": "video", "codec_name": "hevc",
+         "profile": "Main 10" if profile == "main10" else "Main",
+         "level": int(ctl.get("level_override", round(float(level) * 30))),
+         "width": w, "height": h, "pix_fmt": "yuv420p10le" if profile == "main10" else "yuv420p",
+         "color_transfer": v.get("color_transfer"), "bit_rate": "35000000", "disposition": {}},
+        {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": int(arg("-ac", "2")),
+         "tags": {"language": "chi"}},
+    ],
+}
+for fmt, path in outputs:
+    with open(path, "wb") as f:
+        if fmt == "mp4":
+            f.write(b"FAKEPROBE:" + json.dumps(out_probe).encode("utf-8"))
+        else:
+            f.write(b"1\n00:00:01,000 --> 00:00:02,000\nhello\n")
+sys.stdout.write("progress=end\n")

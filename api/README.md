@@ -23,6 +23,7 @@
 | `busy` / `unhealthy` | 503 | 是 |
 | `path_not_mapped` / `path_not_allowed` | 400 / 任务失败：路径不在映射表或允许目录内 | 否 |
 | `source_missing` / `unsupported_source` | 任务失败：原片不在、原片规格做不到（例如杜比视界 P5 要 HDR10、SDR 片要 HDR10） | 否 |
+| `source_changed` | 任务失败：原片大小和提交时给的 `size_bytes` 不一致（排队期间被替换） | 否 |
 | `output_exists` | 任务失败：成品已存在 | 否 |
 | `output_busy` | 任务失败：`.part` 正在被别的任务写 | 是 |
 | `no_space` | 任务失败：输出目录空间不够 | 是 |
