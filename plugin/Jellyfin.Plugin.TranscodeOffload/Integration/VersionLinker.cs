@@ -87,22 +87,6 @@ public sealed class VersionLinker
         var primary = outputPrimary ? outp : src;
         var alternate = outputPrimary ? src : outp;
 
-        // 原片改名后 Jellyfin 给新路径建了新条目，旧条目连同旧链接一起没了：旧链接改到成品上的引用还在成品上，
-        // 记进新日志（视为已改；改前的样子里旧原片 id 换成改名后的原片），撤销时同样要现状和改完的样子一致才还给改名后的原片
-        var inherited = new List<RefChange>();
-        if (entry.Link is { Step: LinkJournal.Done } old
-            && old.PrimaryId.Equals(primary.Id)
-            && !old.AlternateId.Equals(alternate.Id)
-            && _library.GetItemById(old.AlternateId) is null)
-        {
-            foreach (var r in old.Refs)
-            {
-                r.Applied = true;
-                r.Before = r.Before.Select(g => g == old.AlternateId ? alternate.Id : g).ToList();
-                inherited.Add(r);
-            }
-        }
-
         var now = DateTime.UtcNow;
         var journal = new LinkJournal
         {
@@ -115,7 +99,6 @@ public sealed class VersionLinker
             PrimaryPrevPrimaryId = primary.PrimaryVersionId,
             AlternatePrevLinks = LinkIds(alternate),
             AlternatePrevPrimaryId = alternate.PrimaryVersionId,
-            Refs = inherited,
             StartedUtc = now,
             UpdatedUtc = now,
         };

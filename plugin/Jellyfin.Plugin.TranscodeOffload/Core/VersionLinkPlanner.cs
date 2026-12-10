@@ -7,7 +7,7 @@ namespace Jellyfin.Plugin.TranscodeOffload.Core;
 public sealed class LinkFacts
 {
     public bool SourceFound { get; init; }
-    /// <summary>原片文件在磁盘上（Jellyfin 里还没有条目时用来区分「刚改名、等扫库」和「原片没了」）。</summary>
+    /// <summary>原片文件在磁盘上（Jellyfin 里还没有条目时用来区分「还没扫到、等扫库」和「原片没了」）。</summary>
     public bool SourceFileExists { get; init; }
     public bool OutputFound { get; init; }
     public bool SameItem { get; init; }
@@ -31,8 +31,8 @@ public sealed class LinkFacts
 /// Jellyfin 已经按文件名自己归了组时不再加链接（否则版本列表里同一个文件出现两次），但要确认默认播放的是成品：
 /// 12.4 按文件名归组时，文件名和文件夹名完全相同的那个文件当主版本（VideoListResolver），常见的「原片名 = 文件夹名」
 /// 就会让原片当主版本、默认播放原片；没有同名文件时带分辨率字样的文件按分辨率从高到低排第一（原片 2160p 也会压过成品 1080p）。
-/// 12.4 没有给插件改这个顺序的接口（IMediaSourceProvider 只能追加动态源），这种情况不算完成，标出来等原片改名
-/// （改成「文件夹名 - 原片」这类不带分辨率字样的名字）后重扫，下一轮复查通过才完成。按文件名归的组每次扫库都会重建，插件不去改它的主版本。
+/// 12.4 没有给插件改这个顺序的接口（IMediaSourceProvider 只能追加动态源）。按 Owner 2026-12-10 的决定，这类片子接受默认播原片：
+/// 只标记 default_is_source 并在插件页列出，用户手动选成品版本，不改原片文件名。按文件名归的组每次扫库都会重建，插件不去改它的主版本。
 /// </summary>
 public static class VersionLinkPlanner
 {
@@ -40,7 +40,7 @@ public static class VersionLinkPlanner
     {
         if (!f.SourceFound)
         {
-            // 原片文件还在（比如刚改了名）只是 Jellyfin 还没扫到：等，不判失败
+            // 原片文件还在只是 Jellyfin 还没扫到：等，不判失败
             return f.SourceFileExists ? LinkDecision.Wait : LinkDecision.SourceMissing;
         }
 

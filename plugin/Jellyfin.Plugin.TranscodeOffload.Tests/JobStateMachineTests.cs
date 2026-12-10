@@ -197,8 +197,9 @@ public class JobStateMachineTests
         e.State = EntryState.AwaitingLink;
         JobStateMachine.ApplyLink(e, LinkDecision.GroupedSourceDefault, Now);
         Assert.Equal((EntryState.AwaitingLink, "default_is_source"), (e.State, e.ErrorCode));
+        Assert.DoesNotContain("改名成", e.ErrorMessage); // Owner 定了不改原片文件名，提示里不能再建议改名
 
-        // 原片改名、重扫后主版本变成成品
+        // 以后 Jellyfin 的主版本变成了成品（比如扫库重建分组），复查时自动完成
         JobStateMachine.ApplyLink(e, LinkDecision.AlreadyGrouped, Now);
         Assert.Equal(EntryState.Done, e.State);
         Assert.Null(e.ErrorCode);

@@ -15,7 +15,7 @@ public enum LinkDecision
     SourceMissing,
     /// <summary>原片或成品已经属于别的版本组，不自动动，标给 Owner。</summary>
     Conflict,
-    /// <summary>Jellyfin 已按文件名归组，但主版本是原片（默认会播原片）：等原片改名后复查。</summary>
+    /// <summary>Jellyfin 已按文件名归组，但主版本是原片（默认会播原片）：只标记 default_is_source（Owner 已接受）。</summary>
     GroupedSourceDefault,
 }
 
@@ -26,11 +26,10 @@ public static class JobStateMachine
     public static readonly TimeSpan SubmitRetryBackoff = TimeSpan.FromMinutes(10);
     public const int MaxVerifyFailures = 30;
 
-    /// <summary>默认播的是原片时给人看的处理办法（12.4 的排序规则见 VersionLinkPlanner）。</summary>
+    /// <summary>默认播的是原片时给人看的说明（12.4 的排序规则见 VersionLinkPlanner；处理方式按 Owner 2026-12-10 的决定）。</summary>
     public const string SourceDefaultHint =
         "Jellyfin 按文件名归组，主版本是原片，默认会播原片（原片文件名和文件夹名相同，或原片名里的分辨率比成品高）。"
-        + "插件改不了这个顺序：把原片改名成「<文件夹名> - 原片」这类不带 1080p / 2160p 等分辨率字样的名字后重新扫库，"
-        + "成品（名字带 1080p）就排第一；插件会按文件身份（inode）找回改名后的原片（只在同一目录里改名才认得出，移到别处或复制的不认），复查通过后完成";
+        + "插件改不了这个顺序；按 Owner 决定接受默认播原片、不改原片文件名：看的时候在版本里手动选成品";
 
     public static void ApplyRemote(LedgerEntry e, RemoteJob remote, DateTime now, int maxAttempts)
     {
@@ -202,7 +201,8 @@ public static class JobStateMachine
                 e.ErrorCode = e.ErrorMessage = null;
                 break;
             case LinkDecision.GroupedSourceDefault:
-                // 不算完成：留在 AwaitingLink，每轮复查；原片改名重扫后主版本变成成品就完成
+                // 只标记并在插件页列出（Owner 已接受这类片子默认播原片）；留在 AwaitingLink 每轮只读复查，
+                // 万一以后 Jellyfin 的主版本变成了成品就自动完成
                 e.State = EntryState.AwaitingLink;
                 e.ErrorCode = "default_is_source";
                 e.ErrorMessage = SourceDefaultHint;

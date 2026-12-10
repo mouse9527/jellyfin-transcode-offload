@@ -171,10 +171,6 @@ public sealed class OffloadEngine : IDisposable
         }
 
         var now = DateTime.UtcNow;
-        if (RelocatedTo(path, now))
-        {
-            return false; // 台账里某条的原片改名成了这个文件：已改到新路径，不当新片
-        }
 
         if (File.GetLastWriteTimeUtc(path) > now.AddMinutes(-rules.MinFileAgeMinutes))
         {
@@ -236,7 +232,6 @@ public sealed class OffloadEngine : IDisposable
             UpdatedUtc = now,
             Priority = item.DateCreated > now.AddDays(-rules.NewItemDays) ? rules.NewItemPriority : 0,
             SourceSize = facts.SizeBytes,
-            SourceFileId = FileIdentity.Read(path),
             SourceDurationSeconds = facts.DurationSeconds,
             Hits = verdict.Hits.ToList(),
             Target = plan.Target!,
@@ -329,7 +324,6 @@ public sealed class OffloadEngine : IDisposable
                             await VerifyAsync(e, ct).ConfigureAwait(false);
                             break;
                         case EntryState.AwaitingLink:
-                            EnsureSource(e, now);
                             if (e.Link is { Interrupted: true })
                             {
                                 // 上次链接做了一半（Jellyfin 重启、异常）：先撤回原样，再按现状重新判断
@@ -419,7 +413,6 @@ public sealed class OffloadEngine : IDisposable
             var now = DateTime.UtcNow;
             foreach (var e in Ledger.Entries().Where(x => x.State == EntryState.Done))
             {
-                EnsureSource(e, now);
                 var facts = _linker.Inspect(e.SourcePath, e.OutputPath ?? e.ExpectedOutputPath, Config.PreferOutputAsDefault, out _, out _);
                 if (!facts.OutputListedBySource && !facts.SameItem)
                 {
@@ -441,96 +434,6 @@ public sealed class OffloadEngine : IDisposable
         {
             _gate.Release();
         }
-    }
-
-    // ------------------------------------------------------------------ 原片改名：按新路径找回原片
-
-    /// <summary>
-    /// 原片还在台账记的路径就什么都不做（台账没记文件身份的补记上）；不在了（比如为了默认播成品人工给原片改了名），
-    /// 在原目录里找文件身份（设备号 + inode）和大小都相同的视频，找到恰好一个就把台账改到新路径。返回 true = 台账路径上现在有原片。认不出（同一文件的多个硬链接）打 source_ambiguous 标记。
-    /// 调用方持有 _gate。
-    /// </summary>
-    private bool EnsureSource(LedgerEntry e, DateTime now)
-    {
-        if (File.Exists(e.SourcePath))
-        {
-            // 早先建的台账没记身份：原片还在原路径时补记（之后改名才认得出）
-            if (string.IsNullOrEmpty(e.SourceFileId) && FileIdentity.Read(e.SourcePath) is { } id)
-            {
-                e.SourceFileId = id;
-                Ledger.Save();
-            }
-
-            return true;
-        }
-
-        if (string.IsNullOrEmpty(e.SourceFileId) || e.SourceSize is null)
-        {
-            return false; // 没有身份可比对：不猜
-        }
-
-        var dir = Path.GetDirectoryName(e.SourcePath);
-        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
-        {
-            return false;
-        }
-
-        // 只给大小相同的视频取身份（statx 一次一个文件）
-        var candidates = new DirectoryInfo(dir).EnumerateFiles()
-            .Where(f => SourceRelocator.IsVideo(f.Name) && f.Length == e.SourceSize)
-            .Select(f => Path.Combine(dir, f.Name))
-            .Select(p => new SourceCandidate { Path = p, SizeBytes = e.SourceSize.Value, FileId = FileIdentity.Read(p) })
-            .ToList();
-        var taken = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var other in Ledger.Entries().Where(x => !ReferenceEquals(x, e)))
-        {
-            taken.Add(other.SourcePath);
-            taken.Add(other.OutputPath ?? other.ExpectedOutputPath);
-        }
-
-        var (status, found) = SourceRelocator.Pick(e, candidates, taken);
-        if (status == SourceRelocator.Ambiguous)
-        {
-            Ledger.SetFlag(e.SourcePath, "source_ambiguous", e.Hits, now);
-            return false;
-        }
-
-        if (status != SourceRelocator.Found || found is null)
-        {
-            return false;
-        }
-
-        var old = e.SourcePath;
-        Ledger.ClearFlag(old);
-        e.SourcePath = found;
-        if (_library.FindByPath(found, false) is { } item)
-        {
-            e.SourceItemId = item.Id.ToString("N");
-        }
-
-        e.UpdatedUtc = now;
-        e.Notes.Add("原片改名了：" + Path.GetFileName(old) + " → " + Path.GetFileName(found) + "，台账已改到新路径");
-        _logger.LogInformation("原片 {Old} 改名为 {New}，台账已跟着改", old, found);
-        Ledger.Save();
-        return true;
-    }
-
-    /// <summary>扫库遇到台账里没有的文件时：先看是不是台账里某条原片改名后的新路径。</summary>
-    private bool RelocatedTo(string path, DateTime now)
-    {
-        var dir = Path.GetDirectoryName(path);
-        foreach (var e in Ledger.Entries())
-        {
-            if (string.Equals(Path.GetDirectoryName(e.SourcePath), dir, StringComparison.Ordinal)
-                && !File.Exists(e.SourcePath)
-                && EnsureSource(e, now)
-                && string.Equals(e.SourcePath, path, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     // ------------------------------------------------------------------ 停用 / 卸载前：撤销链接、核对
