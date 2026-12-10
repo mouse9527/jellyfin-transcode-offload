@@ -314,8 +314,9 @@ class Scheduler:
     # 授权有效 = 没收回，且它那次派发仍是这个任务当前的派发：已派出（running / verifying 且 worker_job_id 一致），
     # 或正在派（queued、派发编号就是这次、还没派完 —— 手机收到请求可能比本服务记下 running 更早开始读原片）。
     # 取消、失联换机、失败重排都会改任务状态或 worker_job_id（重排后 sent=1 的授权不再算「正在派」），授权随即失效，不等下一轮收回
+    # 调用方一发取消（cancel_requested 置位，在等手机的取消 RPC 之前）授权就失效：RPC 返回前任务还是 running，不能靠状态判断
     _LIVE_GRANT = ("SELECT g.* FROM grants g JOIN jobs j ON j.id = g.job_id "
-                   "WHERE g.token=? AND g.revoked IS NULL AND ("
+                   "WHERE g.token=? AND g.revoked IS NULL AND j.cancel_requested = 0 AND ("
                    "(j.state IN ('running','verifying') AND j.worker_job_id = g.worker_job_id) "
                    "OR (j.state = 'queued' AND j.dispatches = g.dispatch_n AND g.sent = 0))")
 

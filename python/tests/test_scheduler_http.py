@@ -27,6 +27,14 @@ class UploadingFake(fake_backend.FakeBackend):
         self.uploaded = {}       # job_id -> 存储端返回的 {"path","size_bytes"}
         self.fetched = {}        # job_id -> 读到的原片字节
         self.errors = []
+        self.cancel_gate = None    # threading.Event：设了就让取消 RPC 卡住，直到它被 set
+        self.cancel_entered = threading.Event()
+
+    def cancel_job(self, job_id):
+        if self.cancel_gate is not None:
+            self.cancel_entered.set()
+            self.cancel_gate.wait(10)
+        return super().cancel_job(job_id)
 
     def submit(self, request):
         status, job = super().submit(request)
@@ -198,6 +206,35 @@ class HttpWorkers(unittest.TestCase):
         self.assertEqual(tow_files.probe_out(tow_files.join(base, main)), "unknown_grant")
         committed = [c["name"] for row in self.env.sched.store.q("SELECT committed FROM grants") for c in json.loads(row["committed"])]
         self.assertEqual(committed, [sub])
+
+    def test_no_publish_while_cancel_rpc_is_pending(self):
+        # 调用方已经取消、调度服务还在等手机的取消 RPC（任务仍是 running）：旧上传也不能发布、不能登记
+        sent = self._running_upload_url("h-8")
+        base = sent["output"]["upload"]["url"]
+        gate = threading.Event()
+        for f in self.fakes():
+            f.cancel_gate = gate
+        t = threading.Thread(target=lambda: self.env.client.cancel("h-8"), daemon=True)
+        t.start()
+        try:
+            self.assertTrue(any(f.cancel_entered.wait(5) for f in self.fakes() if f.submits))
+            self.assertEqual(self.env.client.get("h-8")["state"], "running", "取消 RPC 还没返回")
+            main = sent["output"]["basename"] + ".mp4"
+            with self.assertRaises(tow_files.TransferError) as cm:
+                tow_files.upload(tow_files.join(base, main), self._tmpfile())
+            self.assertFalse(cm.exception.retryable)
+            self.assertFalse(os.path.exists(os.path.join(self.movie, main)))
+            self.assertEqual([n for n in os.listdir(self.movie) if n.startswith(".")], [])
+            committed = [c for row in self.env.sched.store.q("SELECT committed FROM grants") for c in json.loads(row["committed"])]
+            self.assertEqual(committed, [])
+            token = sent["source"]["uri"].split("/files/v1/")[1].split("/")[0]
+            with self.assertRaises(tow_files.GrantRevoked):
+                with self.env.sched.grant_publish_guard(token):
+                    pass
+        finally:
+            gate.set()
+            t.join(10)
+        self.assertEqual(self.env.client.get("h-8")["state"], "cancelled")
 
     def test_requeued_dispatch_cannot_publish(self):
         sent = self._running_upload_url("h-6")
