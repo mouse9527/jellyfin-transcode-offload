@@ -205,7 +205,8 @@ class Behaviour(unittest.TestCase):
         time.sleep(0.2)
         self.env.client.cancel("p-0")
         self.assertEqual(self.done("p-low")["state"], "succeeded")
-        self.assertEqual([r["id"] for r in self.b.submits], ["p-0.d1", "p-high.d1", "p-low.d1"])
+        # phone-a 刚标成不健康时，调度服务可能还没刷新健康状态、先派给它被 503 拒了（派发编号会加 1），所以只比任务 id 的顺序
+        self.assertEqual([r["id"].rsplit(".d", 1)[0] for r in self.b.submits], ["p-0", "p-high", "p-low"])
 
 
 class Exhausted(unittest.TestCase):
