@@ -11,7 +11,7 @@
 - **幂等**：`id` 由调用方生成。同一个 `id` 再提交同样的请求返回 200 和现有任务；请求不同返回 409 `id_conflict`。
 - **取消未知 id 会封住它**：`DELETE` 一个还没有的 `id`，先记下这个 `id`（持久化，保留期同已结束任务）再回 **404 `fenced`**，之后用它提交一律 409 `id_conflict`。
   `fenced` 是明确的封号确认；普通的 404 `not_found`（还不会封号的旧版实现）不算，调用方不能据此认为「还在路上的旧提交」不会再入队。
-  这样调用方在提交超时、结果不明时，用 `DELETE` 拿到 404 就能确认：那份还在路上的提交以后也不会入队。`GET` 的 404 没有这个保证。
+  这样调用方在提交超时、结果不明时，用 `DELETE` 拿到 404 `fenced` 就能确认：那份还在路上的提交以后也不会入队。`GET` 的 404、`DELETE` 的普通 404 `not_found` 都没有这个保证。
 - **能力**：目标超出 `capabilities` 声明（例如 level 6.1、码率超上限）返回 422 `unsupported_target`；暂时不能接（忙、过热、和 mobile-mcp 冲突）返回 503，`retryable: true`。
 - **原片和成品放在哪（存储后端可替换）**：`capabilities.storage` 声明后端支持哪些方式，缺省等价于 `{source: [path], output: [path]}`。
   - `source.path`（或 `file://`）+ `output.directory`：后端能直接访问存储（将来能挂载 NAS 的机器）。路径是被调用方命名空间里的绝对路径；调用方（Jellyfin 插件）发 Jellyfin 看到的路径，调度服务按 ConfigMap 里的映射表换掉，再把结果路径换回来。
