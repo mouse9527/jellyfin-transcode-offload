@@ -3,6 +3,7 @@
 import copy
 import json
 import os
+import sqlite3
 import threading
 import time
 import types
@@ -37,12 +38,19 @@ class BlockingFake(fake_backend.FakeBackend):
         super().__init__(*a, **kw)
         self.gate = None
         self.entered = threading.Event()
+        self.results = []          # (worker 任务 id, 状态码)：卡住的提交最后怎么处理的
 
     def submit(self, request):
         if self.gate is not None:
             self.entered.set()
             self.gate.wait(10)
-        return super().submit(request)
+        try:
+            out = super().submit(request)
+        except tow_api.ApiError as e:
+            self.results.append((request["id"], e.status))
+            raise
+        self.results.append((request["id"], out[0]))
+        return out
 
 
 class DrainBase(unittest.TestCase):
@@ -258,6 +266,13 @@ class IdleRules(DrainBase):
         st = sched.drain_status()
         self.assertEqual((st["dispatching"], st["orphans"], st["drained"]), (0, 0, True))
         self.assertIsNone(sched.grant_lookup(token))
+        # 确认用的是 DELETE（封住 id），不是 GET：还在路上的旧提交之后到也入不了队
+        self.assertIn("lp-1.d1", self.env.fakes["phone-a"].fenced)
+        late = sf.request("lp-1")
+        late["id"] = "lp-1.d1"
+        with self.assertRaises(tow_api.ApiError) as cm:
+            self.env.fakes["phone-a"].submit(late)
+        self.assertEqual(cm.exception.status, 409)
         self.assertEqual(sched.get_job("lp-1")["state"], "queued")
 
     def test_leftover_pending_on_unreachable_worker_becomes_orphan(self):
@@ -327,6 +342,68 @@ class RestartMidDispatch(DrainBase):
         self.assertEqual(self.env.client.get("cr-1")["state"], "succeeded", seen)
         job = self.env.client.get("cr-1")
         self.assertEqual(job["assigned_to"], "phone-a")
+        self.assertEqual(len(fake.submits), 1, "接管，不重派")
+        st = _wait(lambda: (lambda x: x if x["drained"] else None)(self.status()), what="空闲")
+        self.assertEqual((st["dispatching"], st["running"], st["orphans"]), (0, 0, 0))
+
+
+class LateSubmit(DrainBase):
+    """派发结果不明（超时），worker 回 404 之后原提交才到（复审意见 1）：放行之后原提交不能再入队。"""
+    env_kw = {"n_workers": 1, "fake_cls": BlockingFake, "http_timeout_s": 0.5}
+
+    def test_submit_arriving_after_confirmed_404_cannot_enqueue(self):
+        fake = self.env.fakes["phone-a"]
+        fake.gate = threading.Event()
+        self.submit(sf.request("ls-1"))
+        self.assertTrue(fake.entered.wait(5))
+        self.env.admin.drain()
+        # 调度这边 0.5 秒超时 → 结果不明 → 待取消 → DELETE 回 404（worker 封住这个 id）→ 放行
+        _wait(lambda: (lambda x: x if x["drained"] else None)(self.status()), what="空闲")
+        self.assertIn("ls-1.d1", fake.fenced)
+        fake.gate.set()                               # 卡在 worker 里的原提交这时才处理
+        _wait(lambda: fake.results, what="原提交处理完")
+        self.assertEqual(fake.results, [("ls-1.d1", 409)])
+        self.assertNotIn("ls-1.d1", fake.jobs, "放行之后原提交不能入队")
+        self.assertTrue(self.status()["drained"])
+        self.assertEqual(self.env.client.get("ls-1")["state"], "queued")
+
+
+class RecordFailure(DrainBase):
+    """手机已接单（202），但调度写 running 失败（复审意见 2）：待确认记录不能丢，核对接管前不报空闲。"""
+    env_kw = {"n_workers": 1, "fake_cls": BlockingFake, "http_timeout_s": 8.0, "run_s": 1.5}
+
+    def test_unrecorded_dispatch_keeps_pending_and_is_adopted(self):
+        sched = self.env.sched
+        fake = self.env.fakes["phone-a"]
+        fake.gate = threading.Event()
+        store = sched.store
+        orig = store.x
+        failed = []
+
+        def flaky(sql, args=()):
+            if not failed and sql.startswith("UPDATE jobs SET state='running'") and "progress=?" in sql:
+                failed.append(sql)
+                raise sqlite3.OperationalError("database is locked")
+            return orig(sql, args)
+
+        store.x = flaky
+        self.submit(sf.request("rf-1"))
+        self.assertTrue(fake.entered.wait(5))
+        self.env.admin.drain()
+        fake.gate.set()
+        _wait(lambda: failed, what="记账失败")
+        seen = []
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            st = self.status()
+            job = self.env.client.get("rf-1")
+            seen.append((st["drained"], st["dispatching"], job["state"]))
+            if job["state"] in TERMINAL:
+                break
+            self.assertFalse(st["drained"], "手机在跑没记上账的任务，不能报空闲：%s" % st)
+            time.sleep(0.05)
+        job = self.env.client.get("rf-1")
+        self.assertEqual((job["state"], job["assigned_to"]), ("succeeded", "phone-a"), seen)
         self.assertEqual(len(fake.submits), 1, "接管，不重派")
         st = _wait(lambda: (lambda x: x if x["drained"] else None)(self.status()), what="空闲")
         self.assertEqual((st["dispatching"], st["running"], st["orphans"]), (0, 0, 0))

@@ -178,6 +178,17 @@ class ContractSuite:
             status, body = self.client().call(method, "/v1/jobs/no-such-job-" + uuid.uuid4().hex[:6])
             self.assertError(status, body, 404, "not_found")
 
+    def test_cancel_of_unknown_id_fences_it(self):
+        # DELETE 一个还没有的 id：404，并且这个 id 之后不能再提交（409）。
+        # 调用方据此确认「还在路上的旧提交」不会在它确认之后再入队
+        req = self.make_request(self.new_id())
+        status, body = self.client().call("DELETE", "/v1/jobs/" + req["id"])
+        self.assertError(status, body, 404, "not_found")
+        status, body = self.client().call("POST", "/v1/jobs", req)
+        self.assertError(status, body, 409, "id_conflict")
+        status, body = self.client().call("GET", "/v1/jobs/" + req["id"])
+        self.assertError(status, body, 404, "not_found")
+
     # ------------------------------------------------------------ 跑完 / 取消
 
     def test_job_runs_to_success(self):
