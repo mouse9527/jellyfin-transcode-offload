@@ -32,7 +32,9 @@ class OpenApiDocument(unittest.TestCase):
     def test_version_and_paths(self):
         doc = self.schema.doc
         self.assertEqual(doc["openapi"], "3.1.0")
-        self.assertEqual(sorted(doc["paths"]), ["/v1/admin/drain", "/v1/capabilities", "/v1/jobs", "/v1/jobs/{id}"])
+        self.assertEqual(sorted(doc["paths"]), ["/v1/admin/drain", "/v1/admin/holds", "/v1/admin/holds/{id}", "/v1/admin/workers",
+                                                "/v1/admin/workers/{name}/push", "/v1/capabilities", "/v1/device", "/v1/jobs",
+                                                "/v1/jobs/{id}"])
         self.assertEqual(sorted(doc["paths"]["/v1/jobs/{id}"]), ["delete", "get", "parameters"])
         self.assertEqual(sorted(k for k in doc["paths"]["/v1/admin/drain"] if k in HTTP_METHODS), ["delete", "get", "post"])
         self.assertEqual(doc["security"], [{"bearer": []}])
@@ -51,10 +53,41 @@ class OpenApiDocument(unittest.TestCase):
                 self.assertIn("401", op["responses"], "%s %s" % (method, path))
 
     def test_admin_operations_declare_403_and_404(self):
-        for method, op in self.schema.doc["paths"]["/v1/admin/drain"].items():
-            if method in HTTP_METHODS:
-                self.assertIn("403", op["responses"], method)
-                self.assertIn("404", op["responses"], method)
+        for path, ops in self.schema.doc["paths"].items():
+            if not path.startswith("/v1/admin/"):
+                continue
+            for method, op in ops.items():
+                if method in HTTP_METHODS:
+                    self.assertIn("403", op["responses"], (path, method))
+                    self.assertIn("404", op["responses"], (path, method))
+
+    def test_unattended_schemas(self):
+        """M-747：读数推送、挂起。挂起的任务对外仍是 queued（v1 状态枚举不变），另带可选的 hold。"""
+        s = self.schema
+        self.assertEqual(s.doc["components"]["schemas"]["Job"]["properties"]["state"]["enum"],
+                         ["queued", "running", "verifying", "succeeded", "failed", "cancelled"])
+        self.assertNotIn("hold", s.doc["components"]["schemas"]["Job"]["required"])
+        rep = {"collected_at": "2026-12-10T08:00:00.123Z", "age_s": 4.5, "battery_temp_c": 33.5, "battery_level": 78,
+               "charging": False, "plugged": ["usb"], "cpu_temp_c": 52.1, "thermal_status": 0}
+        self.assertEqual(s.validate(rep, "DeviceReport"), [])
+        self.assertEqual(s.validate(dict(rep, plugged=None, battery_level=None), "DeviceReport"), [])
+        self.assertTrue(s.validate(dict(rep, plugged=["usb", "magic"]), "DeviceReport"))
+        self.assertTrue(s.validate(dict(rep, collected_at="2026-12-10T08:00:00+08:00"), "DeviceReport"))
+        self.assertTrue(s.validate(dict(rep, age_s=-1), "DeviceReport"))
+        bad = dict(rep)
+        del bad["plugged"]
+        self.assertTrue(s.validate(bad, "DeviceReport"))
+        hold = {"reason": "battery_low", "since": "2026-12-10T08:00:00Z", "stops": 2}
+        self.assertEqual(s.validate(hold, "Hold"), [])
+        self.assertTrue(s.validate(dict(hold, stops=0), "Hold"))
+        with open(os.path.join(EXAMPLES, "job-failed.json"), encoding="utf-8") as f:
+            job = json.load(f)
+        queued = dict(job, state="queued", finished_at=None, hold=hold)
+        self.assertEqual(s.validate(queued, "Job"), [])
+        self.assertTrue(s.validate(dict(queued, state="held"), "Job"), "不新增任务状态")
+        code_doc = s.doc["components"]["schemas"]["ErrorBody"]["properties"]["code"]["description"]
+        for code in ("battery_low", "device_stale"):
+            self.assertIn(code, code_doc)
 
     def test_draining_is_documented_and_retryable(self):
         submit = self.schema.doc["paths"]["/v1/jobs"]["post"]["responses"]

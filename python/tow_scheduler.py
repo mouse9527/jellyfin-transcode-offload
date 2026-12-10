@@ -13,7 +13,12 @@
 - worker 的设备状态（温度、电量、充电、温控档位）和 ffmpeg 版本在 capabilities.workers[] 里转出；
 - 状态持久化在本地 SQLite（集群里是 local PV，不放 NAS）；
 - drain（暂停接单）：管理接口 POST / DELETE /v1/admin/drain 运行中切换，不用重启；打开后新提交回 503 draining（可重试），
-  不再派单，已派出的照常跑完；状态存库，重启后保持；GET /v1/admin/drain 报是否已空闲（给片库整理脚本用，见 SCHEDULER.md）。
+  不再派单，已派出的照常跑完；状态存库，重启后保持；GET /v1/admin/drain 报是否已空闲（给片库整理脚本用，见 SCHEDULER.md）；
+- 读数转发：worker 配了 metrics_url（phone-metrics 的 /api/v1/phones/<名字>）的，每 metrics.poll_s 秒取一次，
+  新鲜的读数推给 worker（POST /v1/device）。推送失败只记日志。状态和暂停 / 恢复推送在管理接口 /v1/admin/workers 下；
+- 电源 / 读数中止（battery_low、device_stale）不算失败次数，但单独计次：同优先级里中止过的往后排，
+  同一任务中止到 max_power_aborts 次就挂起（不再自动派发，对外仍是 queued + hold 字段），管理接口 DELETE /v1/admin/holds/{id} 放回；
+- 派单前查成品目录的剩余空间（space.min_free_bytes + 预估成品大小），不够就留在队里。
 
 用法：python tow_scheduler.py --config /etc/tow/scheduler.json
 """
@@ -25,6 +30,8 @@ import hashlib
 import json
 import os
 import posixpath
+import re
+import shutil
 import signal
 import sqlite3
 import sys
@@ -53,6 +60,14 @@ DEFAULT_CONFIG = {
     # 同一任务因过热（thermal）被 worker 停止的次数上限：到了就失败、不再自动重排（0 = 不限）。
     # worker 过热会停掉任务、从头再转（M-736：不能 SIGSTOP 暂停），不设上限的话一部总是转不完的长片会反复占住队首
     "max_thermal_stops": 3,
+    # 同一任务因电量不足（battery_low）或读数过期（device_stale）被中止的次数到这个数就挂起（hold），要人工放回（0 = 不挂起）
+    "max_power_aborts": 2,
+    # 读数转发：worker 配 metrics_url 才转发；poll_s 取数间隔（phone-metrics 30 秒采一次）
+    "metrics": {"poll_s": 15.0, "timeout_s": 5.0},
+    # 派单前查成品目录的剩余空间：剩余 < min_free_bytes + 预估成品大小就不派、留在队里。0 = 不查。
+    # 成品目录按 local_path_map 映射成本服务的挂载路径（本服务要能看到片库）
+    # 预估成品大小 = 目标音视频码率 × 原片时长（请求的 source.duration_s）× 1.05；不知道时长就按 unknown_duration_s（4 小时）估，偏保守
+    "space": {"min_free_bytes": 0, "unknown_duration_s": 14400.0, "log_every_s": 600.0},
     "tick_s": 5.0,
     "health_s": 60.0,
     "lost_after_s": 900.0,
@@ -69,7 +84,10 @@ DEFAULT_CONFIG = {
 SIDECAR_EXTS = (".srt", ".ass", ".ssa", ".vtt")
 
 # 这些失败是环境原因，不算这部片的重试次数
-UNCOUNTED = {"thermal", "preempted", "worker_lost", "worker_restarted", "busy", "unhealthy", "output_busy", "no_space"}
+UNCOUNTED = {"thermal", "preempted", "worker_lost", "worker_restarted", "busy", "unhealthy", "output_busy", "no_space",
+             "battery_low", "device_stale"}
+# 电源 / 读数中止：不算失败次数，但单独计次（power_aborts），到 max_power_aborts 就挂起
+POWER_CODES = ("battery_low", "device_stale")
 ACTIVE = ("running", "verifying")
 
 
@@ -163,6 +181,85 @@ def failure_decision(error, attempts, max_attempts):
     return "retry", counted
 
 
+_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?(Z|[+-]00:?00)$")
+
+
+def metrics_to_report(snap, extra_age_s=0.0):
+    """phone-metrics 的单台快照（/api/v1/phones/<名字>）-> 推给 worker 的读数（DeviceReport）。
+    不新鲜（fresh=false）、没有采集时间或没有电池读数的返回 (None, 原因)：不推，worker 到截止点自然进入 device_stale。"""
+    if not isinstance(snap, dict):
+        return None, "快照不是 JSON 对象"
+    if not snap.get("fresh"):
+        return None, "phone-metrics 说读数不新鲜（fresh=false，age_seconds=%s）" % snap.get("age_seconds")
+    m = _ISO_RE.match(str(snap.get("collected_at") or ""))
+    if not m:
+        return None, "collected_at 格式不对：%r" % snap.get("collected_at")
+    bat = snap.get("battery")
+    if not isinstance(bat, dict):
+        return None, "没有电池读数"
+    thermal = snap.get("thermal") if isinstance(snap.get("thermal"), dict) else {}
+    age = snap.get("age_seconds")
+    if not isinstance(age, (int, float)) or isinstance(age, bool) or age < 0:
+        return None, "age_seconds 不对：%r" % (age,)
+
+    def num(v):
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    def integer(v, lo=None, hi=None):
+        if not isinstance(v, (int, float)) or isinstance(v, bool):
+            return None
+        v = int(round(v))
+        if (lo is not None and v < lo) or (hi is not None and v > hi):
+            return None
+        return v
+
+    plugged = bat.get("plugged")
+    if isinstance(plugged, list):
+        plugged = [p for p in ("ac", "usb", "wireless", "dock") if p in plugged]
+    else:
+        plugged = None
+    charging = bat.get("charging")
+    return {
+        "collected_at": m.group(1) + (m.group(2) or "") + "Z",
+        "age_s": round(float(age) + max(0.0, float(extra_age_s)), 3),
+        "battery_temp_c": num(bat.get("temperature_celsius")),
+        "battery_level": integer(bat.get("level_percent"), 0, 100),
+        "charging": charging if isinstance(charging, bool) else None,
+        "plugged": plugged,
+        "cpu_temp_c": num(thermal.get("cpu_max_celsius")),
+        "thermal_status": integer(thermal.get("status_code"), 0),
+    }, None
+
+
+def estimate_output(req, space_cfg):
+    """派单前的成品大小预估（字节）：目标音视频码率 × 原片时长 × 1.05；请求里没有时长就按 space.unknown_duration_s 算。"""
+    duration = req["source"].get("duration_s")
+    if not duration:
+        duration = float(space_cfg.get("unknown_duration_s") or 14400.0)
+    return tow_api.estimate_output_bytes(req["target"], duration)
+
+
+def without_hints(req):
+    """去掉只是提示、不决定「是不是同一个任务」的字段：source.duration_s（只用来估空间）。"""
+    req = copy.deepcopy(req)
+    req.get("source", {}).pop("duration_s", None)
+    return req
+
+
+def same_job(stored, request):
+    """同一个 id 重交是不是同一份请求：比较时不看 source.duration_s。旧版插件交过、没收到应答，升级后带上片长重交，
+    或者反过来，都算同一份（回 200 取回已有任务，不回 409）。jobs.request 本身不存片长（另存 job_hints，见 _submit_locked）。"""
+    return tow_api.same_request(without_hints(stored), without_hints(request))
+
+
+def fetch_json(url, timeout):
+    """GET 一个 JSON（phone-metrics 不要令牌）。网络错误抛 OSError，内容不是 JSON 抛 ValueError。"""
+    import urllib.request
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
 def pick_worker(target, idle, caps_of, excluded):
     """从空闲 worker 里挑一台能做这个目标的；优先没失败过的，只剩被排除的也可以（单台降级）。"""
     capable = [w for w in idle if caps_of.get(w) and tow_api.target_unsupported_reason(target, caps_of[w]) is None]
@@ -236,6 +333,22 @@ CREATE TABLE IF NOT EXISTS thermal_stops (
     job_id TEXT PRIMARY KEY,
     n INTEGER NOT NULL,
     last REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS power_aborts (
+    job_id TEXT PRIMARY KEY,
+    n INTEGER NOT NULL,
+    last REAL NOT NULL,
+    reason TEXT
+);
+CREATE TABLE IF NOT EXISTS holds (
+    job_id TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    since TEXT NOT NULL,
+    stops INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS job_hints (
+    job_id TEXT PRIMARY KEY,
+    duration_s REAL
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -327,6 +440,11 @@ class WorkerState:
         self.device = None
         self.ffmpeg_version = None
         self.storage = spec.get("storage", "path")
+        # 读数转发（C1）：phone-metrics -> 本服务 -> worker 的 POST /v1/device
+        self.metrics_url = spec.get("metrics_url")
+        self.push_enabled = True        # 管理接口可暂停（只在内存里，重启后恢复）
+        self.relay = {"last_fetch_at": None, "fetch_error": None, "fresh": None, "collected_at": None, "age_s": None,
+                      "readings": None, "last_push_at": None, "push_result": None, "push_error": None}
 
 
 def _worker_token(spec):
@@ -352,6 +470,9 @@ class Scheduler:
         self.inflight = set()
         self._cancel_sent = {}
         self._unfenced_logged = set()   # 回过普通 404、没确认封号的 (worker, worker 任务 id)，只记一次日志
+        self._space_logged = {}         # 任务 id -> 上次记「空间不够、暂不派」日志的时间
+        self._relay_logged = {}         # (worker, fetch|push) -> 上次记的失败原因
+        self.disk_usage = shutil.disk_usage
         rows = self.store.q("SELECT value FROM settings WHERE key='drain'")
         self.drain = json.loads(rows[0]["value"]) if rows else None
         if self.drain:
@@ -478,8 +599,12 @@ class Scheduler:
         rows = self.store.q("SELECT * FROM jobs WHERE id=?", (request["id"],))
         if rows:
             # 同一份请求重交只是取回已有任务，drain 时也照常回 200
-            if tow_api.same_request(json.loads(rows[0]["request"]), request):
-                return 200, row_to_job(rows[0])
+            if same_job(json.loads(rows[0]["request"]), request):
+                if request["source"].get("duration_s"):
+                    # 第一次交的没带片长（旧版插件），这次带了：补记下来，估空间更准
+                    self.store.x("INSERT OR IGNORE INTO job_hints (job_id, duration_s) VALUES (?,?)",
+                                 (request["id"], float(request["source"]["duration_s"])))
+                return 200, self._job_out(rows[0])
             raise tow_api.ApiError(409, "id_conflict", "id 已被另一份请求占用")
         if self.store.q("SELECT 1 FROM fenced WHERE id=?", (request["id"],)):
             raise tow_api.ApiError(409, "id_conflict", "这个 id 已经被取消过，不能再提交")
@@ -497,9 +622,16 @@ class Scheduler:
         if known and all(tow_api.target_unsupported_reason(request["target"], c) for c in known):
             raise tow_api.ApiError(422, "unsupported_target", tow_api.target_unsupported_reason(request["target"], known[0]))
         now = tow_api.utc_now()
+        # jobs.request 里不存提示字段（片长另存 job_hints）：带库回退到不认识 duration_s 的旧版时，
+        # 插件去掉片长用同一个 id 重交，旧版拿库里这份逐字比较也是同一份请求（回 200 找回原任务，不回 409）
         try:
-            self.store.x("INSERT INTO jobs (id, request, state, created_at, updated_at, progress) VALUES (?,?,?,?,?,?)",
-                         (request["id"], json.dumps(request, ensure_ascii=False), "queued", now, now, _j(tow_api.empty_progress())))
+            with self.store.transaction():
+                self.store.x("INSERT INTO jobs (id, request, state, created_at, updated_at, progress) VALUES (?,?,?,?,?,?)",
+                             (request["id"], json.dumps(without_hints(request), ensure_ascii=False), "queued", now, now,
+                              _j(tow_api.empty_progress())))
+                if request["source"].get("duration_s"):
+                    self.store.x("INSERT OR REPLACE INTO job_hints (job_id, duration_s) VALUES (?,?)",
+                                 (request["id"], float(request["source"]["duration_s"])))
         except sqlite3.IntegrityError:
             return self._submit_locked(request)
         self.kick.set()
@@ -507,7 +639,23 @@ class Scheduler:
 
     def get_job(self, job_id):
         rows = self.store.q("SELECT * FROM jobs WHERE id=?", (job_id,))
-        return row_to_job(rows[0]) if rows else None
+        return self._job_out(rows[0]) if rows else None
+
+    def _job_out(self, r):
+        """接口里的任务：挂起的任务 state 仍是 queued（v1 的枚举不变），另带 hold 字段。"""
+        job = row_to_job(r)
+        self._apply_hints(r["id"], job["request"])          # 原样回显请求：片长另存，这里补回去
+        if r["state"] == "queued":
+            h = self.store.q("SELECT reason, since, stops FROM holds WHERE job_id=?", (r["id"],))
+            if h:
+                job["hold"] = {"reason": h[0]["reason"], "since": h[0]["since"], "stops": int(h[0]["stops"])}
+        return job
+
+    def _apply_hints(self, job_id, req):
+        h = self.store.q("SELECT duration_s FROM job_hints WHERE job_id=?", (job_id,))
+        if h and h[0]["duration_s"]:
+            req["source"]["duration_s"] = h[0]["duration_s"]
+        return req
 
     def cancel_job(self, job_id):
         with self.store.lock:
@@ -520,6 +668,7 @@ class Scheduler:
         if r["state"] in tow_api.TERMINAL_STATES:
             return row_to_job(r)
         self.store.x("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job_id,))
+        self.store.x("DELETE FROM holds WHERE job_id=?", (job_id,))
         if r["state"] in ACTIVE and r["assigned_to"] in self.workers:
             try:
                 remote = self.workers[r["assigned_to"]].client.cancel(r["worker_job_id"])
@@ -565,6 +714,7 @@ class Scheduler:
         with self.store.lock:
             active = self.store.q("SELECT id, state, assigned_to FROM jobs WHERE state IN ('running','verifying') ORDER BY id")
             queued = self.store.q("SELECT COUNT(*) AS n FROM jobs WHERE state='queued'")[0]["n"]
+            held = self.store.q("SELECT COUNT(*) AS n FROM holds h JOIN jobs j ON j.id = h.job_id WHERE j.state='queued'")[0]["n"]
             orphans = self.store.q("SELECT worker, worker_job_id FROM orphans ORDER BY worker, worker_job_id")
             pending = {r["worker_job_id"] for r in self.store.q("SELECT worker_job_id FROM pending_dispatches")}
             dispatching = len(pending | self.inflight)
@@ -581,9 +731,113 @@ class Scheduler:
             "dispatching": dispatching,
             "uploads_in_progress": uploads,
             "queued": int(queued),
+            "held": int(held),            # 挂起的任务含在 queued 里，和 queued 一样不影响 idle
             "orphans": len(orphans),
             "active_jobs": [{"id": r["id"], "state": r["state"], "assigned_to": r["assigned_to"]} for r in active],
         }
+
+    # ---------------------------------------------------------- 读数转发（C1）
+
+    def relay_metrics(self, now=None, only=None):
+        """每台配了 metrics_url 的 worker：从 phone-metrics 取一次读数，新鲜的推给 worker（POST /v1/device）。
+        取数或推送失败只记日志和状态（GET /v1/admin/workers），不影响派单；worker 收不到新读数会自己在截止点进入 device_stale。"""
+        timeout = float((self.cfg.get("metrics") or {}).get("timeout_s") or 5.0)
+        for w in self.workers.values():
+            if not w.metrics_url or (only and w.name != only):
+                continue
+            t0 = time.monotonic()
+            try:
+                snap = fetch_json(w.metrics_url, timeout)
+                report, why = metrics_to_report(snap, time.monotonic() - t0)
+            except (OSError, ValueError) as e:
+                snap, report, why = None, None, "取不到 phone-metrics：%s" % type(e).__name__
+            with self.store.lock:
+                w.relay["last_fetch_at"] = tow_api.utc_now()
+                w.relay["fetch_error"] = why
+                if isinstance(snap, dict):
+                    w.relay["fresh"] = bool(snap.get("fresh"))
+                    w.relay["collected_at"] = snap.get("collected_at")
+                    age = snap.get("age_seconds")
+                    w.relay["age_s"] = age if isinstance(age, (int, float)) and not isinstance(age, bool) else None
+                if report is not None:
+                    w.relay["readings"] = report
+                enabled = w.push_enabled
+            if why:
+                self._relay_log(w, "fetch", why)
+            if report is None or not enabled:
+                continue
+            report = dict(report, age_s=round(report["age_s"] + (time.monotonic() - t0), 3))
+            try:
+                ack = w.client.push_device(report)
+                err = None
+            except tow_api.ClientError as e:
+                ack, err = None, "worker 回 %s %s" % (e.status, e.code)
+            except (OSError, ValueError) as e:
+                ack, err = None, "推不到 worker：%s" % type(e).__name__
+            with self.store.lock:
+                w.relay["last_push_at"] = tow_api.utc_now()
+                w.relay["push_result"] = ack
+                w.relay["push_error"] = err
+                if ack and ack.get("accepted") and not w.accepting:
+                    w.next_health = 0.0     # 冷启动后的第一份读数：下一轮就重新看能不能接任务，不等 health_s
+            if err:
+                self._relay_log(w, "push", err)
+
+    def _relay_log(self, w, kind, msg):
+        """同一台 worker 同一种失败只在原因变化时记一次，免得每 15 秒刷屏。"""
+        key = (w.name, kind)
+        if self._relay_logged.get(key) != msg:
+            self._relay_logged[key] = msg
+            tow_api.log("读数转发 %s（%s）：%s" % (w.name, kind, msg))
+
+    def _relay_view(self, w):
+        with self.store.lock:
+            return dict(w.relay, name=w.name, metrics_url=w.metrics_url, push_enabled=w.push_enabled)
+
+    def workers_status(self):
+        return {"workers": [self._relay_view(w) for _, w in sorted(self.workers.items())]}
+
+    def set_push(self, name, on):
+        """暂停 / 恢复给这台 worker 推读数（读数过期演练用）。没有这台 worker 回 404。"""
+        w = self.workers.get(name)
+        if w is None:
+            raise tow_api.ApiError(404, "not_found", "没有这台 worker：%s" % name)
+        with self.store.lock:
+            changed = w.push_enabled != bool(on)
+            w.push_enabled = bool(on)
+        if changed:
+            tow_api.log("读数转发 %s：%s" % (name, "恢复推送" if on else "暂停推送（管理员）"))
+        return self._relay_view(w)
+
+    def run_metrics(self):
+        poll = float((self.cfg.get("metrics") or {}).get("poll_s") or 15.0)
+        while not self.stop_event.is_set():
+            try:
+                self.relay_metrics()
+            except Exception as e:  # noqa: BLE001 —— 转发出错不能让线程退出
+                tow_api.log("读数转发出错：%r" % e)
+            self.stop_event.wait(poll)
+
+    # ---------------------------------------------------------- 挂起（管理接口）
+
+    def list_holds(self):
+        rows = self.store.q("SELECT h.job_id, h.reason, h.since, h.stops, j.request FROM holds h JOIN jobs j ON j.id = h.job_id "
+                            "WHERE j.state='queued' ORDER BY h.since, h.job_id")
+        return {"holds": [{"id": r["job_id"], "reason": r["reason"], "since": r["since"], "stops": int(r["stops"]),
+                           "basename": (json.loads(r["request"]).get("output") or {}).get("basename")} for r in rows]}
+
+    def release_hold(self, job_id):
+        """人工放回队列：去掉挂起、清零电源 / 读数中止次数，任务回到正常排序。没有这个挂起的任务回 404。"""
+        with self.store.transaction():
+            rows = self.store.q("SELECT j.state FROM holds h JOIN jobs j ON j.id = h.job_id WHERE h.job_id=?", (job_id,))
+            if not rows or rows[0]["state"] != "queued":
+                raise tow_api.ApiError(404, "not_found", "没有这个挂起的任务")
+            self.store.x("DELETE FROM holds WHERE job_id=?", (job_id,))
+            self.store.x("DELETE FROM power_aborts WHERE job_id=?", (job_id,))
+            self.store.x("UPDATE jobs SET not_before=0 WHERE id=? AND state='queued'", (job_id,))
+        tow_api.log("任务 %s 由管理员放回队列（去掉挂起）" % job_id)
+        self.kick.set()
+        return self.get_job(job_id)
 
     # ---------------------------------------------------------- 调度循环
 
@@ -690,9 +944,16 @@ class Scheduler:
         rows = self.store.q("SELECT n FROM thermal_stops WHERE job_id=?", (job_id,))
         return int(rows[0]["n"]) if rows else 0
 
+    def _power_aborts(self, job_id):
+        rows = self.store.q("SELECT n FROM power_aborts WHERE job_id=?", (job_id,))
+        return int(rows[0]["n"]) if rows else 0
+
     def _failed_remote(self, r, error, now):
         decision, attempts = failure_decision(error, int(r["attempts"]), int(self.cfg["max_attempts"]))
         ts = tow_api.utc_now()
+        if error.get("code") in POWER_CODES and error.get("retryable"):
+            self._power_abort(r, error, decision, attempts, ts, now)
+            return
         thermal = error.get("code") == "thermal" and error.get("retryable")
         if not thermal:
             self._apply_failure(r, error, decision, attempts, ts, now, None)
@@ -735,6 +996,23 @@ class Scheduler:
         tow_api.log("任务 %s 在 %s 上失败（%s%s），重新排队" % (r["id"], r["assigned_to"], error.get("code"),
                                                          "，第 %d 次过热" % thermal_n if thermal_n else ""))
         return done
+
+    def _power_abort(self, r, error, decision, attempts, ts, now):
+        """电量不足 / 读数过期：不算失败次数（UNCOUNTED），但单独计次；到 max_power_aborts 次就挂起（不再自动派发，等人工放回）。
+        重排、计次、挂起在同一个事务里：要么都生效，要么都不生效（任务还是 running，下一轮照样能看到这次中止）。"""
+        with self.store.transaction():
+            n = self._power_aborts(r["id"]) + 1
+            done = self._apply_failure(r, error, decision, attempts, ts, now, None)
+            if not done:
+                return
+            self.store.x("INSERT OR REPLACE INTO power_aborts (job_id, n, last, reason) VALUES (?,?,?,?)",
+                         (r["id"], n, now, error.get("code")))
+            limit = int(self.cfg.get("max_power_aborts") or 0)
+            if decision == "retry" and limit and n >= limit:
+                self.store.x("INSERT OR REPLACE INTO holds (job_id, reason, since, stops) VALUES (?,?,?,?)",
+                             (r["id"], error.get("code"), ts, n))
+                tow_api.log("任务 %s 因 %s 已中止 %d 次，挂起：不再自动派发，等人工放回（DELETE /v1/admin/holds/%s）"
+                            % (r["id"], error.get("code"), n, r["id"]))
 
     def _record_thermal(self, job_id, n, now):
         self.store.x("INSERT OR REPLACE INTO thermal_stops (job_id, n, last) VALUES (?,?,?)", (job_id, n, now))
@@ -894,14 +1172,16 @@ class Scheduler:
         idle = [n for n, w in sorted(self.workers.items()) if w.enabled and w.healthy and w.accepting and n not in busy]
         if not idle:
             return
-        queued = self.store.q("SELECT * FROM jobs WHERE state='queued' AND not_before<=? ORDER BY created_at", (now,))
-        # 同优先级里，因过热停过的往后排（停过的次数少的先派），免得一部总是过热的长片在手机凉下来后又抢回队首
-        hot = {r["job_id"]: int(r["n"]) for r in self.store.q("SELECT job_id, n FROM thermal_stops")}
-        queued = sorted(queued, key=lambda r: (-int(json.loads(r["request"]).get("priority", 0)), hot.get(r["id"], 0), r["created_at"]))
+        # 挂起的任务不派（等人工放回）
+        queued = self.store.q("SELECT * FROM jobs WHERE state='queued' AND not_before<=? "
+                              "AND id NOT IN (SELECT job_id FROM holds) ORDER BY created_at", (now,))
+        queued = sorted(queued, key=self._dispatch_key(queued))
         for r in queued:
             if not idle:
                 return
-            req = json.loads(r["request"])
+            req = self._apply_hints(r["id"], json.loads(r["request"]))
+            if not self._space_ok(r, req, now):
+                continue
             excluded = json.loads(r["excluded"] or "[]")
             name = pick_worker(req["target"], idle, self.caps, excluded)
             if name is None:
@@ -914,6 +1194,42 @@ class Scheduler:
                 return
             if outcome in ("sent", "busy", "down"):
                 idle.remove(name)
+
+    def _dispatch_key(self, rows):
+        """派单顺序：优先级高的先；同优先级里，被中止过的往后排（过热次数 + 电源 / 读数中止次数，少的先派），
+        免得一部总是被打断的长片又抢回队首；再按提交时间。"""
+        hot = {r["job_id"]: int(r["n"]) for r in self.store.q("SELECT job_id, n FROM thermal_stops")}
+        power = {r["job_id"]: int(r["n"]) for r in self.store.q("SELECT job_id, n FROM power_aborts")}
+        return lambda r: (-int(json.loads(r["request"]).get("priority", 0)), hot.get(r["id"], 0) + power.get(r["id"], 0), r["created_at"])
+
+    def _space_ok(self, r, req, now):
+        """成品目录剩余空间 ≥ space.min_free_bytes + 预估成品大小才派。预估按目标码率 × 原片时长（不看原片大小：
+        目标码率可能比原片高，例如 15 Mbps 的原片转 35 Mbps，成品比原片大一倍多）；请求没给时长就按 unknown_duration_s 估。
+        查不了（目录不可见）也不派，免得转了几个小时最后上传被拒。"""
+        space = self.cfg.get("space") or {}
+        need_free = int(space.get("min_free_bytes") or 0)
+        if need_free <= 0:
+            return True
+        out_dir = map_local(req["output"].get("directory") or posixpath.dirname(req["source"]["path"]), self.cfg["local_path_map"])
+        estimate = estimate_output(req, space)
+        try:
+            free = self.disk_usage(out_dir).free if out_dir else None
+        except OSError as e:
+            free, problem = None, "查不了剩余空间：%r" % e
+        else:
+            problem = None if free is not None else "成品目录映射不到本服务的挂载路径"
+        if problem is None and free >= need_free + estimate:
+            return True
+        if problem is None:
+            basis = "按片长 %d 秒" % int(req["source"]["duration_s"]) if req["source"].get("duration_s") \
+                else "请求没给片长，按 %d 小时" % int(float(space.get("unknown_duration_s") or 14400.0) / 3600)
+            problem = "剩余 %.1f GiB，要求 ≥ %.1f GiB（门槛）+ %.1f GiB（预估成品，%s × 目标码率）" % (
+                free / 1024 ** 3, need_free / 1024 ** 3, estimate / 1024 ** 3, basis)
+        last = self._space_logged.get(r["id"])
+        if last is None or now - last >= float(self.cfg["space"].get("log_every_s") or 600):
+            self._space_logged[r["id"]] = now
+            tow_api.log("任务 %s 暂不派：%s（%s）" % (r["id"], problem, out_dir))
+        return False
 
     def _http_request(self, r, req, wreq, name):
         """http 方式：生成授权，把请求改成 HTTP 源 + 上传。返回授权令牌，配置不对返回 None。"""
@@ -968,6 +1284,7 @@ class Scheduler:
     def _send_unlocked(self, r, req, name, now):
         w = self.workers[name]
         wreq = copy.deepcopy(req)
+        wreq["source"].pop("duration_s", None)      # 只给本服务估空间用，不转给 worker（旧版 worker 的 schema 不认识）
         n = int(r["dispatches"]) + 1
         wreq["id"] = worker_job_id(r["id"], n)
         token = None
@@ -1036,6 +1353,10 @@ class Scheduler:
         self.store.x("DELETE FROM jobs WHERE state IN ('succeeded','failed','cancelled') AND updated_at < ?", (cutoff,))
         self.store.x("DELETE FROM fenced WHERE created < ?", (now - float(self.cfg["retain_days"]) * 86400,))
         self.store.x("DELETE FROM thermal_stops WHERE job_id NOT IN (SELECT id FROM jobs)")
+        self.store.x("DELETE FROM power_aborts WHERE job_id NOT IN (SELECT id FROM jobs)")
+        self.store.x("DELETE FROM holds WHERE job_id NOT IN (SELECT id FROM jobs WHERE state='queued')")
+        self.store.x("DELETE FROM job_hints WHERE job_id NOT IN (SELECT id FROM jobs)")
+        self._space_logged = {k: v for k, v in self._space_logged.items() if now - v < 86400}
 
 
 def _dedupe(items):
@@ -1055,6 +1376,8 @@ def start(cfg, tokens=None, admin_tokens=None):
                                                       publish_guard=sched.grant_publish_guard)
     sched.refresh_health(time.time(), force=True)
     threading.Thread(target=sched.run_forever, name="tow-dispatch", daemon=True).start()
+    if any(w.metrics_url for w in sched.workers.values()):
+        threading.Thread(target=sched.run_metrics, name="tow-metrics", daemon=True).start()
     if tokens is None:
         tokens = [tow_api.read_token(cfg.get("token_file"), cfg.get("token_env"))]
     if admin_tokens is None:

@@ -68,6 +68,21 @@ public sealed class HttpTranscodeService : ITranscodeService
     public async Task<RemoteJob> SubmitAsync(JobRequest request, CancellationToken ct)
     {
         var (status, body) = await SendAsync(HttpMethod.Post, "v1/jobs", request, ct).ConfigureAwait(false);
+        if (status == 400 && request.Source.DurationSeconds is not null)
+        {
+            // 片长（source.duration_s）只是 0.2.0.0 加的估空间提示。回退到旧版调度服务时，它的 schema 不认识这个字段，
+            // 校验不过回 400、不入库：去掉片长、用同一个 id 再交一次，旧版照常接。新版回 400 是别的原因，再交一次也还是 400
+            var plain = new JobRequest
+            {
+                Id = request.Id,
+                Source = new JobSource { Path = request.Source.Path, SizeBytes = request.Source.SizeBytes },
+                Output = request.Output,
+                Target = request.Target,
+                Priority = request.Priority,
+            };
+            (status, body) = await SendAsync(HttpMethod.Post, "v1/jobs", plain, ct).ConfigureAwait(false);
+        }
+
         if (status != 200 && status != 202)
         {
             throw ErrorFrom(status, body);

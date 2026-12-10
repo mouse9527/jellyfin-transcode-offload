@@ -54,12 +54,22 @@ public static class JobStateMachine
         e.UpdatedUtc = now;
         e.ResubmitSameId = false;
         e.WaitReason = null;
+
+        // 挂起（hold）和上次中止原因只用于显示，不影响状态：挂起的任务服务端仍报 queued，插件照常按排队等，不重交
+        e.HoldReason = remote.Hold?.Reason;
+        e.HoldSince = remote.Hold?.Since;
+        e.HoldStops = remote.Hold?.Stops;
+        e.LastAbortCode = null;
+        e.LastAbortMessage = null;
         switch (remote.State)
         {
             case "queued":
             case "running":
             case "verifying":
                 e.State = EntryState.Submitted;
+                // 被中止后重新排队的任务：error 里是上次中止的原因（不是失败，不写 ErrorCode）
+                e.LastAbortCode = remote.Error?.Code;
+                e.LastAbortMessage = remote.Error?.Message;
                 break;
             case "succeeded":
                 if (remote.Result is null || string.IsNullOrEmpty(remote.Result.Path))
@@ -179,6 +189,9 @@ public static class JobStateMachine
         e.RemoteState = null;
         e.Percent = e.Speed = e.EtaSeconds = e.PausedSeconds = e.UploadPercent = null;
         e.Phase = e.Throttle = null;
+        e.HoldReason = e.HoldSince = null;
+        e.HoldStops = null;
+        e.LastAbortCode = e.LastAbortMessage = null;
         e.NextActionUtc = null;
         e.UpdatedUtc = now;
     }

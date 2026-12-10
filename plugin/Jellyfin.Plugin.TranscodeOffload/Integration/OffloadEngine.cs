@@ -9,6 +9,8 @@ using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.TranscodeOffload.Configuration;
 using Jellyfin.Plugin.TranscodeOffload.Core;
 using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Entities.Movies;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Logging;
 
@@ -26,6 +28,10 @@ public sealed class OffloadEngine : IDisposable
     private readonly VersionLinker _linker;
     private readonly ILogger<OffloadEngine> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
+
+    // 测试接缝：为 null 时用插件配置 / 插件数据目录的台账 / HTTP 转码服务（生产路径）
+    private readonly Func<PluginConfiguration>? _configOverride;
+    private readonly Func<ITranscodeService>? _serviceOverride;
     private JobLedger? _ledger;
     private DateTime _lastScanRequest = DateTime.MinValue;
 
@@ -36,15 +42,35 @@ public sealed class OffloadEngine : IDisposable
     private bool _drainLogged;
 
     public OffloadEngine(ILibraryManager library, IHttpClientFactory httpFactory, FfprobeRunner ffprobe, VersionLinker linker, ILogger<OffloadEngine> logger)
+        : this(library, httpFactory, ffprobe, linker, logger, null, null, null)
+    {
+    }
+
+    /// <summary>测试用：指定配置、台账和转码服务（依赖注入只用上面的 public 构造函数）。</summary>
+    internal OffloadEngine(
+        ILibraryManager library,
+        IHttpClientFactory httpFactory,
+        FfprobeRunner ffprobe,
+        VersionLinker linker,
+        ILogger<OffloadEngine> logger,
+        Func<PluginConfiguration>? config,
+        JobLedger? ledger,
+        Func<ITranscodeService>? service)
     {
         _library = library;
         _httpFactory = httpFactory;
         _ffprobe = ffprobe;
         _linker = linker;
         _logger = logger;
+        _configOverride = config;
+        _ledger = ledger;
+        _serviceOverride = service;
     }
 
-    private static PluginConfiguration Config => Plugin.Instance?.Configuration ?? new PluginConfiguration();
+    private PluginConfiguration Config => _configOverride?.Invoke() ?? Plugin.Instance?.Configuration ?? new PluginConfiguration();
+
+    /// <summary>测试用：让测试先占住锁，验证「等锁的调用拿到锁后才读 Enabled」。</summary>
+    internal SemaphoreSlim Gate => _gate;
 
     public JobLedger Ledger
     {
@@ -64,6 +90,11 @@ public sealed class OffloadEngine : IDisposable
 
     public ITranscodeService CreateService()
     {
+        if (_serviceOverride is not null)
+        {
+            return _serviceOverride();
+        }
+
         var cfg = Config;
         var http = _httpFactory.CreateClient("TranscodeOffload");
         http.Timeout = TimeSpan.FromSeconds(30);
@@ -132,7 +163,7 @@ public sealed class OffloadEngine : IDisposable
                     {
                         // 服务暂停接单时这一轮不再提交新片（下一轮扫描再看）；已经被拒的那一个进台账等重试
                         var maySubmit = submitted < cfg.MaxSubmitPerRun && !_serviceDraining;
-                        if (await ConsiderAsync(video, rules, cfg, service, maySubmit, ct).ConfigureAwait(false))
+                        if (await ConsiderAsync(video, rules, service, maySubmit, ct).ConfigureAwait(false))
                         {
                             submitted++;
                         }
@@ -160,44 +191,83 @@ public sealed class OffloadEngine : IDisposable
         }
     }
 
-    private async Task<bool> ConsiderAsync(Video item, RuleSet rules, PluginConfiguration cfg, ITranscodeService service, bool maySubmit, CancellationToken ct)
+    private async Task<bool> ConsiderAsync(Video item, RuleSet rules, ITranscodeService service, bool maySubmit, CancellationToken ct)
     {
-        var path = item.Path;
-        if (string.IsNullOrEmpty(path) || item.ExtraType is not null || !File.Exists(path))
+        var ev = EvaluateItem(item, rules, DateTime.UtcNow);
+        if (ev.Verdict != ItemVerdict.Ready || ev.Entry is null)
         {
             return false;
         }
 
+        if (!maySubmit)
+        {
+            return false; // 这一轮提交数到上限了，下一轮再说
+        }
+
+        var entry = ev.Entry;
+        var counted = await SubmitAsync(entry, service, ct).ConfigureAwait(false);
+        Ledger.Upsert(entry);
+        return counted;
+    }
+
+    /// <summary>
+    /// 单个条目按规则和台账判断（扫描和「立即提交」共用同一套，不另写规则）。会更新「需要人工看」的标记；
+    /// 同名成品已经在时直接以校验中写进台账（和以前的扫描一样）。不提交、不落盘，由调用方负责。
+    /// </summary>
+    private ItemEvaluation EvaluateItem(Video item, RuleSet rules, DateTime now)
+    {
+        var path = item.Path;
+        if (item.ExtraType is not null)
+        {
+            return ItemEvaluation.Skip("is_extra", "这是附加内容（预告、花絮等），不转");
+        }
+
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+        {
+            return ItemEvaluation.Skip("source_missing", "原片文件不存在或读不到：" + path);
+        }
+
         if (TargetPlanner.IsOutputName(Path.GetFileNameWithoutExtension(path)))
         {
-            return false; // 我们自己的成品
+            return ItemEvaluation.Skip("is_output", "这是插件转出来的成品"); // 我们自己的成品
         }
 
         var existing = Ledger.FindBySource(path);
         if (existing is not null)
         {
-            return false; // 已经在台账里（包括失败的：失败的在页面上手动重试）
+            // 已经在台账里（包括失败的：失败的在页面上手动重试）
+            var hint = existing.State is EntryState.Failed or EntryState.Cancelled ? "，要重新提交请用「重试」" : string.Empty;
+            return new ItemEvaluation
+            {
+                Verdict = ItemVerdict.InLedger,
+                Code = "already_in_ledger",
+                Message = "台账里已经有这部片（状态 " + existing.State + "）" + hint,
+                Entry = existing,
+            };
         }
-
-        var now = DateTime.UtcNow;
 
         if (File.GetLastWriteTimeUtc(path) > now.AddMinutes(-rules.MinFileAgeMinutes))
         {
-            return false; // 可能还在拷贝
+            // 可能还在拷贝
+            return ItemEvaluation.Skip("source_too_new", "原片 " + rules.MinFileAgeMinutes + " 分钟内改过，可能还在拷贝，稍后再提交");
         }
 
         var facts = MediaFactsReader.Read(item);
         var verdict = RuleEvaluator.Evaluate(facts, rules);
         if (verdict.Tier == Tier.Unknown || verdict.Tier == Tier.Unsupported)
         {
-            Ledger.SetFlag(path, verdict.Tier == Tier.Unknown ? "no_stream_info" : "unsupported_container", verdict.Hits, now);
-            return false;
+            var flag = verdict.Tier == Tier.Unknown ? "no_stream_info" : "unsupported_container";
+            Ledger.SetFlag(path, flag, verdict.Hits, now);
+            return ItemEvaluation.Skip(flag, verdict.Tier == Tier.Unknown
+                ? "Jellyfin 里没有这部片的流信息，已列进「需要人工看的片子」"
+                : "容器不支持（光盘镜像等），已列进「需要人工看的片子」");
         }
 
         if (!RuleEvaluator.ShouldTranscode(verdict, rules))
         {
             Ledger.ClearFlag(path);
-            return false;
+            return ItemEvaluation.Skip("not_needed", "按规则不需要转码（档位 " + verdict.TierName
+                + (verdict.Hits.Count > 0 ? "，命中 " + string.Join(", ", verdict.Hits) : string.Empty) + "）");
         }
 
         // 同一条目里已经有能直接播放的版本（之前转过、或人工放的）就不转
@@ -211,15 +281,16 @@ public sealed class OffloadEngine : IDisposable
             if (TargetPlanner.IsOutputName(Path.GetFileNameWithoutExtension(other.Path))
                 || RuleEvaluator.Evaluate(MediaFactsReader.Read(other), rules).Tier == Tier.None)
             {
-                return false;
+                return ItemEvaluation.Skip("has_playable_version", "同一条目里已经有能直接播放的版本：" + other.Path);
             }
         }
 
         var plan = TargetPlanner.Make(facts, rules);
         if (!plan.Ok)
         {
-            Ledger.SetFlag(path, plan.Reason ?? "cannot_plan", verdict.Hits, now);
-            return false;
+            var reason = plan.Reason ?? "cannot_plan";
+            Ledger.SetFlag(path, reason, verdict.Hits, now);
+            return ItemEvaluation.Skip(reason, "定不出成品规格（" + reason + "），已列进「需要人工看的片子」");
         }
 
         Ledger.ClearFlag(path);
@@ -253,17 +324,16 @@ public sealed class OffloadEngine : IDisposable
             entry.State = EntryState.Verifying;
             entry.Notes.Add("成品已存在，没有重新提交");
             Ledger.Upsert(entry);
-            return false;
+            return new ItemEvaluation
+            {
+                Verdict = ItemVerdict.OutputExists,
+                Code = "output_exists",
+                Message = "成品已存在，没有重新提交，直接校验后挂版本",
+                Entry = entry,
+            };
         }
 
-        if (!maySubmit)
-        {
-            return false; // 这一轮提交数到上限了，下一轮再说
-        }
-
-        var counted = await SubmitAsync(entry, service, ct).ConfigureAwait(false);
-        Ledger.Upsert(entry);
-        return counted;
+        return new ItemEvaluation { Verdict = ItemVerdict.Ready, Entry = entry };
     }
 
     /// <returns>false：转码服务暂停接单（drain），没交上，已按稍后重试处理（不算这一轮的提交数）。</returns>
@@ -272,7 +342,12 @@ public sealed class OffloadEngine : IDisposable
         var request = new JobRequest
         {
             Id = entry.JobId,
-            Source = new JobSource { Path = entry.SourcePath, SizeBytes = entry.SourceSize },
+            Source = new JobSource
+            {
+                Path = entry.SourcePath,
+                SizeBytes = entry.SourceSize,
+                DurationSeconds = entry.SourceDurationSeconds is double d && d > 0 ? d : null,
+            },
             Output = new JobOutput { Basename = entry.Basename },
             Target = entry.Target,
             Priority = entry.Priority,
@@ -605,15 +680,24 @@ public sealed class OffloadEngine : IDisposable
         }
     }
 
-    public async Task<bool> RetryAsync(string key, CancellationToken ct)
+    /// <summary>
+    /// 管理员重试失败 / 取消的条目。先拿锁，拿到锁之后再看总开关：关着就返回 <see cref="RetryResult.Disabled"/>，不提交、不改台账
+    /// （「撤销全部链接并关闭插件」先关开关再等锁，已经在等锁的重试拿到锁后同样被拦下）。
+    /// </summary>
+    public async Task<RetryResult> RetryAsync(string key, CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (!Config.Enabled)
+            {
+                return RetryResult.Disabled;
+            }
+
             var e = Ledger.Find(key);
             if (e is null || (e.State != EntryState.Failed && e.State != EntryState.Cancelled))
             {
-                return false;
+                return RetryResult.NotFound;
             }
 
             var now = DateTime.UtcNow;
@@ -632,7 +716,89 @@ public sealed class OffloadEngine : IDisposable
             }
 
             Ledger.Save();
-            return true;
+            return RetryResult.Retried;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    // ------------------------------------------------------------------ 管理员：立即提交指定的一部片
+
+    internal const string DisabledCode = "disabled";
+    internal const string DisabledMessage = "插件总开关关着（可能刚被「撤销全部链接并关闭插件」关掉）：没有提交，台账没动";
+
+    /// <summary>
+    /// 立即按规则评估并提交 Jellyfin 里的指定条目：和扫描用同一套判断和台账流程（<see cref="EvaluateItem"/>），但不受 MaxSubmitPerRun 限制。
+    /// 只认扫描范围内的条目（电影、剧集）。
+    /// </summary>
+    public Task<SubmitItemResult> SubmitItemAsync(Guid itemId, CancellationToken ct)
+        => SubmitItemCoreAsync(
+            (rules, now) =>
+            {
+                var item = _library.GetItemById(itemId);
+                if (item is null)
+                {
+                    return null;
+                }
+
+                if (item is not Video video || item is not (Movie or Episode))
+                {
+                    return ItemEvaluation.Skip("unsupported_item_type", "只转电影和剧集（和扫描范围一致），这个条目是 " + item.GetType().Name);
+                }
+
+                return EvaluateItem(video, rules, now);
+            },
+            ct);
+
+    /// <summary>
+    /// 「立即提交」的主体（测试直接调，传入评估函数代替 Jellyfin 条目查找）。先拿锁，拿到锁之后再看总开关：
+    /// 关着就返回 Disabled，不评估、不提交、不改台账。评估函数在锁内调用；返回 null 表示条目不存在。
+    /// </summary>
+    internal async Task<SubmitItemResult> SubmitItemCoreAsync(Func<RuleSet, DateTime, ItemEvaluation?> evaluate, CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var cfg = Config;
+            if (!cfg.Enabled)
+            {
+                return new SubmitItemResult { Status = SubmitItemStatus.Disabled, Code = DisabledCode, Message = DisabledMessage };
+            }
+
+            var rules = RuleSet.Load(cfg.RulesJson);
+            var ev = evaluate(rules, DateTime.UtcNow);
+            if (ev is null)
+            {
+                return new SubmitItemResult { Status = SubmitItemStatus.NotFound, Code = "not_found", Message = "Jellyfin 里没有这个条目" };
+            }
+
+            if (ev.Verdict == ItemVerdict.Ready && ev.Entry is not null)
+            {
+                // 管理员点名要转：不看这一轮的提交上限；drain 标记按这一次重新判断
+                var entry = ev.Entry;
+                _serviceDraining = false;
+                await SubmitAsync(entry, CreateService(), ct).ConfigureAwait(false);
+                Ledger.Upsert(entry);
+                Ledger.Save();
+                _logger.LogInformation("管理员立即提交 {Path}：台账状态 {State}", entry.SourcePath, entry.State);
+                return new SubmitItemResult { Status = SubmitItemStatus.Submitted, Entry = Ledger.SnapshotEntry(entry.Key) };
+            }
+
+            // 评估可能更新了「需要人工看」的标记，或以校验中写进了台账
+            Ledger.Save();
+            if (ev.Verdict == ItemVerdict.OutputExists && ev.Entry is not null)
+            {
+                return new SubmitItemResult { Status = SubmitItemStatus.OutputExists, Code = ev.Code, Message = ev.Message, Entry = Ledger.SnapshotEntry(ev.Entry.Key) };
+            }
+
+            if (ev.Verdict == ItemVerdict.InLedger && ev.Entry is not null)
+            {
+                return new SubmitItemResult { Status = SubmitItemStatus.InLedger, Code = ev.Code, Message = ev.Message, Entry = Ledger.SnapshotEntry(ev.Entry.Key) };
+            }
+
+            return new SubmitItemResult { Status = SubmitItemStatus.Rejected, Code = ev.Code, Message = ev.Message };
         }
         finally
         {

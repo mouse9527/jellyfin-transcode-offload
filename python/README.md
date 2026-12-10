@@ -68,8 +68,25 @@ HDR10、AAC 声道、时长误差 ≤ max(2s, 0.5%)），通过才改名为 `<�
     不再自动重排；同优先级里过热停过的往后排，单台手机时后面的片照样能派（见 SCHEDULER.md「重试」）。失败后要人工决定改阈值、加散热还是换片再重新提交。
   - 旧配置里的 `reduce_duty` / `duty_period_s` / `max_pause_s` 不再使用，留着不报错。
 
-  `capabilities.device`（电池温度、电量、是否在充电、CPU 温度、Thermal Status、档位）和 `progress.throttle` 都能在调度服务里看到。阈值全部可配。
+  `capabilities.device`（电池温度、电量、是否在充电、插电来源、CPU 温度、Thermal Status、档位、读数来源和是否过期）和 `progress.throttle` 都能在调度服务里看到。阈值全部可配。
   电池读数来自 `battery.read_cmd`（`dumpsys battery` 或 `termux-battery-status` 的输出），没配就读 sysfs；读不到 → `battery_unreadable`（不健康）。
+- 设备读数来源和电量规则（M-747，配置 `device`）：
+  - `source: "local"`（默认）：自己读，同上；`source: "push"`：不读本机（`battery` / `thermal` 的命令都不用，不要 root），只认调度服务推来的读数（`POST /v1/device`）。
+  - **读数过期**：每份读数有一个截止点 = 收到时刻 + `stale_s`（90 秒）− 读数在源端的年龄；同一份采样重复推送不续期。还没有读数 → `device_unknown`，
+    过了截止点 → `device_stale`，都不接任务；正在跑的任务在截止点之后 `thermal.poll_s`（10 秒）内中止（`device_stale`，可重试）。编码之后的校验、算哈希、上传也一样：进入每一步前马上看一次，读原片和校验成品的 ffprobe、算哈希和上传过程中每 `thermal.poll_s` 看一次（ffprobe 还没返回也会被杀掉中止，例如经 HTTP 读原片卡住），读数过期或电量到下限就中止（上传到一半中止时存储端丢掉没传完的临时文件，不留半个成品）。
+    读不全的读数（例如电量是 null）不算新读数——读不到不当成「不热」或「电量够」。local 模式下本机读一次读全就算一份新读数。
+  - **电量规则**（`min_level_start` / `min_level_stop` / `require_plugged`，默认不启用，手机部署 60 / 30 / true）：
+
+    | 状态 | 条件 | 对外 | 正在跑的任务 |
+    |---|---|---|---|
+    | 冷启动 | 还没有读数 | healthy，不接，`device_unknown` | — |
+    | 正常 | 读数新鲜、插电、电量 ≥ 60% | 接 | 照常跑 |
+    | 电量不足 | 电量 < 60%（插电也算） | 不接，`battery_low:NN%` | ≤ 30% 就中止（`battery_low`，可重试） |
+    | 拔电 | `plugged` 里没有 `ac` / `usb` | 不接，`unplugged` | 照常跑，≤ 30% 再中止 |
+    | 读数过期 | 过了截止点 | 不接，`device_stale` | 中止（`device_stale`，可重试） |
+
+    「插电」看 `plugged` 有没有 `ac` 或 `usb`，不看电流方向：acc 在 75–80% 主动停充（电流不在充电方向）照样算插电、照样接任务。
+    调度服务对 `battery_low` / `device_stale` 不计失败次数，但同一任务中止 2 次就挂起（见 SCHEDULER.md「挂起」）。
 
 - 看门狗：ffmpeg 的进度（`out_time`）和成品文件（大小、修改时间）`watchdog.stall_s`（默认 300 秒）都没变，就判卡死，停掉任务，
   `stalled`（可重试，计入调度服务的重试次数 `max_attempts`），错误信息写明停在第几秒、多久没动。看文件是为了收尾阶段（例如开了 `faststart`）

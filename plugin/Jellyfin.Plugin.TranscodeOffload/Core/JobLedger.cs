@@ -49,6 +49,13 @@ public sealed class LedgerEntry
     public double? PausedSeconds { get; set; }
     public double? UploadPercent { get; set; }
     public string? AssignedTo { get; set; }
+    /// <summary>调度服务挂起了这个任务（服务端仍是 queued）：原因、起始时间（UTC 字符串，原样）、累计被中止次数。没挂起为 null。</summary>
+    public string? HoldReason { get; set; }
+    public string? HoldSince { get; set; }
+    public int? HoldStops { get; set; }
+    /// <summary>服务端任务还在排队 / 在转时带的上次中止原因（例如 battery_low、device_stale、thermal）；不算插件层面的失败。</summary>
+    public string? LastAbortCode { get; set; }
+    public string? LastAbortMessage { get; set; }
     public string? ErrorCode { get; set; }
     public string? ErrorMessage { get; set; }
     public DateTime CreatedUtc { get; set; }
@@ -150,6 +157,16 @@ public sealed class JobLedger
         lock (_lock)
         {
             return JsonSerializer.Deserialize<LedgerData>(JsonSerializer.Serialize(_data, Json), Json)!;
+        }
+    }
+
+    /// <summary>单条的深拷贝，给接口返回用；没有这条返回 null。</summary>
+    public LedgerEntry? SnapshotEntry(string key)
+    {
+        lock (_lock)
+        {
+            var e = _data.Entries.FirstOrDefault(x => x.Key == key);
+            return e is null ? null : JsonSerializer.Deserialize<LedgerEntry>(JsonSerializer.Serialize(e, Json), Json);
         }
     }
 

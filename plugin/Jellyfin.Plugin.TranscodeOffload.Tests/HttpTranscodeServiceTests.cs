@@ -42,6 +42,63 @@ public class HttpTranscodeServiceTests
     }
 
     [Fact]
+    public async Task SubmitSendsSourceDurationForSpaceEstimate()
+    {
+        // 调度服务按 时长 × 目标码率 估算成品大小、派单前查空间（M-747 C5）
+        var h = new Handler((_, _) => Json(HttpStatusCode.Accepted, "{\"id\":\"jf-0123456789abcdef-1\",\"state\":\"queued\",\"attempts\":0}"));
+        var request = Request();
+        request.Source.DurationSeconds = 7200.5;
+        await Service(h).SubmitAsync(request, CancellationToken.None);
+        var (_, body) = Assert.Single(h.Seen);
+        using var doc = JsonDocument.Parse(body!);
+        Assert.Equal(7200.5, doc.RootElement.GetProperty("source").GetProperty("duration_s").GetDouble());
+    }
+
+    [Fact]
+    public async Task SubmitRetriesWithoutDurationOn400()
+    {
+        // 回退到旧版调度服务（schema 不认识 duration_s，回 400、不入库）：去掉片长、用同一个 id 再交一次
+        const string legacy400 = "{\"error\":{\"code\":\"bad_request\",\"message\":\"$.source: 不允许的字段 duration_s\",\"retryable\":false}}";
+        var h = new Handler((_, body) => body!.Contains("duration_s", StringComparison.Ordinal)
+            ? Json(HttpStatusCode.BadRequest, legacy400)
+            : Json(HttpStatusCode.Accepted, "{\"id\":\"jf-0123456789abcdef-1\",\"state\":\"queued\",\"attempts\":0}"));
+        var request = Request();
+        request.Source.DurationSeconds = 7200;
+        request.Source.SizeBytes = 123;
+        request.Priority = 5;
+        var job = await Service(h).SubmitAsync(request, CancellationToken.None);
+        Assert.Equal("queued", job.State);
+        Assert.Equal(2, h.Seen.Count);
+        using var first = JsonDocument.Parse(h.Seen[0].Body!);
+        using var second = JsonDocument.Parse(h.Seen[1].Body!);
+        Assert.Equal(7200.0, first.RootElement.GetProperty("source").GetProperty("duration_s").GetDouble());
+        Assert.False(second.RootElement.GetProperty("source").TryGetProperty("duration_s", out _));
+        Assert.Equal("jf-0123456789abcdef-1", second.RootElement.GetProperty("id").GetString());
+        Assert.Equal(123, second.RootElement.GetProperty("source").GetProperty("size_bytes").GetInt64());
+        Assert.Equal(5, second.RootElement.GetProperty("priority").GetInt32());
+        Assert.Equal(first.RootElement.GetProperty("target").GetRawText(), second.RootElement.GetProperty("target").GetRawText());
+        Assert.Equal(first.RootElement.GetProperty("output").GetRawText(), second.RootElement.GetProperty("output").GetRawText());
+        Assert.Equal(7200.0, request.Source.DurationSeconds!.Value);   // 不改调用方的请求
+    }
+
+    [Fact]
+    public async Task Submit400IsNotRetriedWithoutDurationAndStillFailsIfPersistent()
+    {
+        const string bad = "{\"error\":{\"code\":\"bad_request\",\"message\":\"basename\",\"retryable\":false}}";
+        var h = new Handler((_, _) => Json(HttpStatusCode.BadRequest, bad));
+        var ex = await Assert.ThrowsAsync<TranscodeServiceException>(() => Service(h).SubmitAsync(Request(), CancellationToken.None));
+        Assert.Equal(("bad_request", false), (ex.Code, ex.Retryable));
+        Assert.Single(h.Seen);                                  // 没带片长：不重交
+
+        h = new Handler((_, _) => Json(HttpStatusCode.BadRequest, bad));
+        var request = Request();
+        request.Source.DurationSeconds = 60;
+        ex = await Assert.ThrowsAsync<TranscodeServiceException>(() => Service(h).SubmitAsync(request, CancellationToken.None));
+        Assert.Equal("bad_request", ex.Code);
+        Assert.Equal(2, h.Seen.Count);                          // 去掉片长只重交一次，还是 400 就照常报错
+    }
+
+    [Fact]
     public async Task SubmitSendsBearerAndSnakeCaseWithoutNulls()
     {
         var h = new Handler((_, _) => Json(HttpStatusCode.Accepted, "{\"id\":\"jf-0123456789abcdef-1\",\"state\":\"queued\",\"attempts\":0,\"extra\":1}"));
@@ -58,6 +115,7 @@ public class HttpTranscodeServiceTests
         Assert.Equal("5.1", root.GetProperty("target").GetProperty("video").GetProperty("level").GetString());
         Assert.False(root.TryGetProperty("priority", out _));
         Assert.False(root.GetProperty("source").TryGetProperty("size_bytes", out _));
+        Assert.False(root.GetProperty("source").TryGetProperty("duration_s", out _));
         Assert.False(root.GetProperty("output").TryGetProperty("directory", out _));
         Assert.False(root.GetProperty("target").GetProperty("subtitles").TryGetProperty("languages", out _));
         Assert.DoesNotContain("ffmpeg", body!, StringComparison.OrdinalIgnoreCase);

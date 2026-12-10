@@ -57,8 +57,27 @@
    挂到 `/run/secrets/transcode-offload/caller-token`，或注入环境变量 `TRANSCODE_OFFLOAD_TOKEN`。
 3. 控制台 → 插件 → Transcode Offload：填转码服务地址，点「测试转码服务连接」，确认后再勾「启用」。
    **默认是关的**：装上不会提交任何任务。
-4. 左侧菜单「离线转码」看队列：进行中（进度、速度、剩余时间、哪台手机，传回进度，温控降速 / 暂停和累计暂停时间）、失败 / 取消（可重试）、
-   需要人工看的片子、已完成；顶部一行是转码服务和每台手机的状态（电池 / CPU 温度、电量、是否充电、温控档位）。
+4. 左侧菜单「离线转码」看队列：进行中（进度、速度、剩余时间、哪台手机，传回进度，温控降速 / 暂停和累计暂停时间；
+   调度服务挂起的任务显示「已挂起」和原因、已中止次数、起始时间，被中止后重新排队的显示上次中止原因）、失败 / 取消（可重试）、
+   需要人工看的片子、已完成；顶部是转码服务状态和每台手机一行（在线与最后上报时间、电量、电池温度、是否插电及类型、不接单的原因
+   如 `battery_low:55%` / `unplugged` / `device_stale`；手机没报设备状态时显示「没有设备状态」）。
+
+## 管理员接口
+
+都在 `/TranscodeOffload` 下，只给管理员（`RequiresElevation`）。
+
+| 接口 | 说明 |
+|---|---|
+| `GET Jobs` | 台账（队列页用） |
+| `GET Service` | 转码服务 `GET /v1/capabilities` 原样转发（含每台手机 `workers[]`）；连不上 502 |
+| `POST Sweep` | 后台扫一遍全库（202） |
+| `POST Items/{itemId}/Submit` | 立即按规则评估并提交指定的一部片（0.2.0.0）：和扫描同一套判断和台账流程，**不受 `MaxSubmitPerRun` 限制**。200 返回台账行（已提交；同名成品已在时为校验中）；404 没有这个条目；409 `disabled`（插件总开关关着）或 `already_in_ledger`（台账里已有，失败 / 取消的用重试）；422 按规则不转（`code` 为原因：`not_needed`、`source_too_new`、`has_playable_version`、`no_stream_info`、`unsupported_container`、`is_output`、`unsupported_item_type`…） |
+| `POST Jobs/{key}/Retry` | 重试失败 / 取消的条目：204；404 没有或不是失败 / 取消；409 `disabled`（0.2.0.0） |
+| `POST Jobs/{key}/Cancel` | 取消：204；404；转码服务没收到取消 502 |
+| `GET Links` / `POST Links/UnlinkAll` | 版本链接核对 / 撤销全部并关闭插件，见下一节 |
+
+「立即提交」和「重试」先拿插件的锁，**拿到锁之后**才看总开关：「撤销全部链接并关闭插件」先关开关再等锁，
+已经在等锁的提交 / 重试拿到锁后也回 409，不往转码服务交任务、不改台账。
 
 插件只提交 `source.path` / `output.directory`（调用方路径），不关心手机怎么读写：手机挂不了 NAS 时由调度服务提供 HTTP 源、
 接收传回的成品并写进原片目录（接口 v1 的存储方式，见 `api/README.md`），插件看到的成品路径不变。
@@ -130,7 +149,8 @@
 本机不编译不跑测试（Owner 2026-11-19），全部在 GitHub Actions：
 
 - `Jellyfin.Plugin.TranscodeOffload.Tests`：规则判定、规格和文件名、台账状态机、成品校验、版本链接决策（含默认播放）、
-  链接日志核对（`LinkAuditTests`）、台账持久化（含链接日志）、HTTP 客户端。
+  链接日志核对（`LinkAuditTests`）、台账持久化（含链接日志）、HTTP 客户端、管理员提交 / 重试拿到锁后才看总开关（`OffloadEngineGateTests`）、
+  调度服务挂起（`hold`）的兼容性和手机状态反序列化（`HoldCompatTests`）。
 - `FakeBackendContractTests`：CI 先起 `python/fake_backend.py`（按 `api/openapi.json` 校验请求），
   插件的 HTTP 客户端和状态机对它跑一遍提交 / 幂等 / 冲突 / 422 / 401 / 取消 / 跑完。
 

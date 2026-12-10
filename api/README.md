@@ -16,6 +16,7 @@
 - **原片和成品放在哪（存储后端可替换）**：`capabilities.storage` 声明后端支持哪些方式，缺省等价于 `{source: [path], output: [path]}`。
   - `source.path`（或 `file://`）+ `output.directory`：后端能直接访问存储（将来能挂载 NAS 的机器）。路径是被调用方命名空间里的绝对路径；调用方（Jellyfin 插件）发 Jellyfin 看到的路径，调度服务按 ConfigMap 里的映射表换掉，再把结果路径换回来。
   - `source.uri`（`http(s)://`，必须支持 Range）+ `output.upload.url`：后端不能挂存储（小米 14 内核没有 NFS/SMB 客户端，M-728）。调度服务为每次派发生成一次性授权，原片从 HTTP 源读，成品在后端本地写好、校验后按下面的「存储协议」上传，由调度服务写进原片目录。原片文件名放在 `source.name`，原片旁的外挂字幕由调度服务列在 `source.external_subtitles`。
+  - `source.duration_s`（可选，秒）：原片时长。调度服务按「时长 × 目标音视频码率」估算成品大小、派单前查空间，不转给 worker；不知道就不给（调度服务按配置的保守时长估）。它只是提示：同一个 `id` 重交时，调度服务比较请求**不看** `duration_s`（带不带、值不同都算同一份请求，以第一次给的片长为准；第一次没给、重交时给了就补记）。旧版调度服务（schema 里没有这个字段）回 400 时，插件去掉片长、用同一个 `id` 再交一次。
   - `path` / `uri` 二选一，`directory` / `upload` 二选一，否则 400。`nfs://` 等用户态方式 v1 不做（Termux 的 ffmpeg 不支持，M-728）。
 - **成品**：写到 `<目录>/<basename>.mp4.part`（upload 方式下是后端本地目录），校验通过后改名为 `<basename>.mp4`（upload 方式下上传并由存储端放好）；外挂字幕写成 `<basename>.<语言>.<srt|ass|…>`。已存在的同名文件一律不覆盖。`DELETE` 取消并删掉 `.part`，不删已完成的成品。
 - **设备状态和温控**：手机 worker 在 `capabilities.device` 报电池温度、电量、是否在充电、CPU 温度、Thermal Status 和温控档位（`none` / `reduced`）；调度服务在 `workers[].device` 原样转出。worker 不再暂停 ffmpeg（M-736：`hevc_mediacodec` 被 SIGSTOP 后会卡死），过热就停止任务（`thermal`，可重试）；`paused` 档和 `progress.paused_s` 保留在 schema 里只为兼容，当前实现不再报。ffmpeg 进度长时间不动的任务以 `stalled`（可重试）结束。`capabilities.ffmpeg_version` 只用于展示，能力按编码器是否可用判断。
@@ -32,6 +33,21 @@
   worker 上的任务要 worker 确认已到终态，或对 `DELETE` 回 404 `fenced`（id 已被封住，还在路上的旧提交也进不来）才放行；`GET` 的 404、`DELETE` 的普通 404 `not_found`（旧版 worker 不封号）都不算。
   派发结果没落库（例如写库失败）时待确认记录保留，下一轮向 worker 核对，之前不算空闲。`drained` = 打开且空闲：此刻没有任务在跑或在动存储，关闭之前也不会有新任务开始。
   `queued` 只报告，不影响空闲。`POST` 返回之后不会再有新任务入库或开始派发（和提交、派发用同一把锁）。
+
+## 设备读数推送（可选接口，M-747）
+- `POST /v1/device`（调用方令牌）：手机 worker 配 `device.source: "push"` 时，由调度服务把 phone-metrics 的读数推过来（`DeviceReport`）。
+  没实现或没开推送的后端回 404。回 `DeviceAck`：`accepted`（是不是一份新读数）、`reason`（`not_newer` / `incomplete:<缺的项>`）、`stale_in_s`、当前 `device`。
+- **唯一截止点**：只有 `collected_at` 比上一份晚、判断要用的项都在的读数才收下，截止点 = worker 收到的时刻 + `stale_s`（90）− `age_s`。
+  只用 worker 本机的单调时钟和读数年龄，不比较两边的时钟。同一份采样重复推送不续期；`age_s ≥ stale_s` 收到就算过期。
+- worker 的状态（`capabilities.health_reasons`）：还没有读数 `device_unknown`；过了截止点 `device_stale`；电量 < `min_level_start` `battery_low:NN%`；
+  没插电（`plugged` 里没有 `ac` / `usb`，不看电流方向）`unplugged`。这几种都是 healthy、不接任务。
+- 跑的过程中：过了截止点就中止（`device_stale`），电量 ≤ `min_level_stop` 就中止（`battery_low`），都可重试；拔电不中止。编码结束后的校验、算哈希和上传同样守住这两条（上传到一半中止时存储端丢掉没传完的临时文件）。
+- `DeviceStatus` 新增可选字段 `plugged`（供电来源数组，空 = 没插电，null = 不知道）、`source`（`local` / `push`）、`collected_at`、`stale`。
+
+## 挂起（调度服务，M-747）
+- 同一任务因 `battery_low` / `device_stale` 中止到上限次数就挂起：**`state` 仍是 `queued`**（状态枚举不变），另带可选字段 `hold: {reason, since, stops}`。
+  不认识 `hold` 的调用方照排队处理即可。挂起的任务不会自动派出，要管理员 `DELETE /v1/admin/holds/{id}` 放回；`GET /v1/admin/holds` 列清单。
+- 读数转发的状态和暂停 / 恢复推送：`GET /v1/admin/workers`、`DELETE` / `POST /v1/admin/workers/{name}/push`（见 python/SCHEDULER.md）。
 
 ## 错误码
 | code | HTTP / 场景 | retryable |
@@ -56,6 +72,7 @@
 | `ffmpeg_failed` / `verify_failed` | 任务失败：编码失败 / 成品校验不过 | 是 |
 | `stalled` | 任务失败：ffmpeg 进度长时间不动（看门狗判卡死，已停止） | 是 |
 | `thermal` / `preempted` | 任务失败：过热持续或到硬上限（worker 已停止任务，不暂停） / 被 mobile-mcp 抢占 | 是 |
+| `battery_low` / `device_stale` | 任务失败：电量到下限 / 设备读数过期（worker 已停止任务）；调度服务不计失败次数，但同一任务到上限次数就挂起 | 是 |
 | `worker_lost` / `worker_restarted` | 任务失败：失联 / worker 重启 | 是 |
 | `cancelled` | 被取消 | 否 |
 

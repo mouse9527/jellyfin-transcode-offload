@@ -10,9 +10,16 @@ backend 需要实现：
     get_job(job_id: str) -> dict | None
     cancel_job(job_id: str) -> dict | None           # 没有这个任务：封住 id 后 raise fenced_error()（404 fenced）
 
+可选（worker 在 device.source=push 时实现；没实现的后端回 404）：
+    push_device(report: dict) -> tuple[int, dict]    # POST /v1/device：调度服务推来的设备读数
+
 管理接口（可选，只有配置了管理令牌才开；目前只有调度服务实现）：
     drain_status() -> dict                           # GET    /v1/admin/drain
     set_drain(on: bool, reason: str | None) -> dict  # POST / DELETE /v1/admin/drain
+    workers_status() -> dict                         # GET    /v1/admin/workers（读数转发的状态，可选）
+    set_push(name: str, on: bool) -> dict            # POST / DELETE /v1/admin/workers/{name}/push（暂停 / 恢复推送，可选）
+    list_holds() -> dict                             # GET    /v1/admin/holds（挂起的任务，可选）
+    release_hold(job_id: str) -> dict                # DELETE /v1/admin/holds/{job_id}（人工放回队列，可选）
 管理令牌和调用方令牌分开：调用方令牌访问 /v1/admin/* 回 403，管理令牌访问其它接口也回 403。
 """
 
@@ -239,6 +246,12 @@ def _video_reason(vt, c):
     return None
 
 
+def estimate_output_bytes(target, duration_s):
+    """成品大小估算：目标音视频码率 × 时长，多留 5%（容器开销、VBR 波动）。worker 查本机空间、调度服务派单前查 NAS 空间共用。"""
+    kbps = target["video"]["bitrate_kbps"] + target["audio"]["bitrate_kbps"]
+    return int(kbps * 1000 / 8 * float(duration_s) * 1.05)
+
+
 def canonical(obj):
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
@@ -297,6 +310,9 @@ def read_token(path=None, env=None):
 
 _JOB_PATH = re.compile(r"^/v1/jobs/([^/]+)$")
 ADMIN_PREFIX = "/v1/admin/"
+_ADMIN_PUSH = re.compile(r"^/v1/admin/workers/([^/]+)/push$")
+_ADMIN_HOLD = re.compile(r"^/v1/admin/holds/([^/]+)$")
+WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ADMIN_METHODS = ("drain_status", "set_drain")
 
 
@@ -404,6 +420,35 @@ class _Handler(BaseHTTPRequestHandler):
             if method == "DELETE":
                 return 200, backend.set_drain(False, None)
             raise ApiError(405, "bad_request", "只支持 GET / POST / DELETE")
+        if path == ADMIN_PREFIX + "workers":
+            _need(backend, "workers_status")
+            if method != "GET":
+                raise ApiError(405, "bad_request", "只支持 GET")
+            return 200, backend.workers_status()
+        m = _ADMIN_PUSH.match(path)
+        if m:
+            _need(backend, "set_push")
+            name = unquote(m.group(1))
+            if not WORKER_NAME_RE.match(name):
+                raise ApiError(404, "not_found", "没有这台 worker")
+            if method not in ("POST", "DELETE"):
+                raise ApiError(405, "bad_request", "只支持 POST / DELETE")
+            # POST = 恢复推送，DELETE = 暂停推送（给读数过期演练用，不动 phone-metrics）
+            return 200, backend.set_push(name, method == "POST")
+        if path == ADMIN_PREFIX + "holds":
+            _need(backend, "list_holds")
+            if method != "GET":
+                raise ApiError(405, "bad_request", "只支持 GET")
+            return 200, backend.list_holds()
+        m = _ADMIN_HOLD.match(path)
+        if m:
+            _need(backend, "release_hold")
+            job_id = unquote(m.group(1))
+            if not JOB_ID_RE.match(job_id):
+                raise ApiError(404, "not_found", "没有这个挂起的任务")
+            if method != "DELETE":
+                raise ApiError(405, "bad_request", "只支持 DELETE")
+            return 200, backend.release_hold(job_id)
         raise ApiError(404, "not_found", "没有这个接口")
 
     def _route(self, method, path):
@@ -420,6 +465,16 @@ class _Handler(BaseHTTPRequestHandler):
             if errs:
                 raise ApiError(400, "bad_request", "; ".join(errs[:10]))
             return backend.submit(req)
+        if path == "/v1/device":
+            if not callable(getattr(backend, "push_device", None)):
+                raise ApiError(404, "not_found", "没有这个接口")
+            if method != "POST":
+                raise ApiError(405, "bad_request", "只支持 POST")
+            req = self._read_json()
+            errs = self.server.schema.validate(req, "DeviceReport")
+            if errs:
+                raise ApiError(400, "bad_request", "; ".join(errs[:10]))
+            return backend.push_device(req)
         m = _JOB_PATH.match(path)
         if m:
             job_id = unquote(m.group(1))
@@ -464,6 +519,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
+
+
+def _need(backend, method):
+    if not callable(getattr(backend, method, None)):
+        raise ApiError(404, "not_found", "没有这个接口")
 
 
 def start_server(backend, host, port, tokens, schema=None, admin_tokens=None):
@@ -550,3 +610,22 @@ class Client:
 
     def undrain(self):
         return self._ok("DELETE", ADMIN_PREFIX + "drain")[1]
+
+    def workers_status(self):
+        return self._ok("GET", ADMIN_PREFIX + "workers")[1]
+
+    def pause_push(self, name):
+        return self._ok("DELETE", ADMIN_PREFIX + "workers/%s/push" % name)[1]
+
+    def resume_push(self, name):
+        return self._ok("POST", ADMIN_PREFIX + "workers/%s/push" % name)[1]
+
+    def holds(self):
+        return self._ok("GET", ADMIN_PREFIX + "holds")[1]
+
+    def release_hold(self, job_id):
+        return self._ok("DELETE", ADMIN_PREFIX + "holds/" + job_id)[1]
+
+    # worker 的读数推送（调用方令牌：调度服务调 worker 用的那个）
+    def push_device(self, report):
+        return self._ok("POST", "/v1/device", report)[1]

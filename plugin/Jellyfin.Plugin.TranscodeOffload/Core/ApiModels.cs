@@ -44,6 +44,8 @@ public sealed class JobSource
 {
     [JsonPropertyName("path")] public string Path { get; set; } = string.Empty;
     [JsonPropertyName("size_bytes")] public long? SizeBytes { get; set; }
+    /// <summary>原片时长（秒，Jellyfin 的 RunTimeTicks），调度服务据此按目标码率估算成品大小、派单前查空间；不知道就不发。</summary>
+    [JsonPropertyName("duration_s")] public double? DurationSeconds { get; set; }
 }
 
 public sealed class JobOutput
@@ -117,8 +119,21 @@ public sealed class RemoteJob
     [JsonPropertyName("attempts")] public int Attempts { get; set; }
     [JsonPropertyName("assigned_to")] public string? AssignedTo { get; set; }
     [JsonPropertyName("progress")] public JobProgress? Progress { get; set; }
+    /// <summary>queued 时可能带：上次被中止的原因（battery_low / device_stale / thermal…），任务已重新排队。</summary>
     [JsonPropertyName("error")] public ErrorBody? Error { get; set; }
     [JsonPropertyName("result")] public JobResult? Result { get; set; }
+    /// <summary>可选：调度服务挂起了这个任务（state 仍是 queued）。0.1.0.0 插件没有这个字段，按 queued 处理。</summary>
+    [JsonPropertyName("hold")] public JobHold? Hold { get; set; }
+}
+
+/// <summary>调度服务把任务挂起（例如手机电量低、设备状态过期）：任务仍是 queued，条件恢复后再派。只用于显示。</summary>
+public sealed class JobHold
+{
+    [JsonPropertyName("reason")] public string? Reason { get; set; }
+    /// <summary>挂起起始时间（UTC，RFC 3339），原样保留字符串。</summary>
+    [JsonPropertyName("since")] public string? Since { get; set; }
+    /// <summary>这个任务累计被中止的次数。</summary>
+    [JsonPropertyName("stops")] public int? Stops { get; set; }
 }
 
 public sealed class VideoCapability
@@ -163,6 +178,8 @@ public sealed class DeviceStatus
     [JsonPropertyName("battery_temp_c")] public double? BatteryTempC { get; set; }
     [JsonPropertyName("battery_level")] public int? BatteryLevel { get; set; }
     [JsonPropertyName("charging")] public bool? Charging { get; set; }
+    /// <summary>供电来源列表（ac / usb / wireless / dock）；空列表 = 没插电；null = 读不到（或旧版 worker 不报）。插电 = 含 ac 或 usb。</summary>
+    [JsonPropertyName("plugged")] public List<string>? Plugged { get; set; }
     [JsonPropertyName("cpu_temp_c")] public double? CpuTempC { get; set; }
     [JsonPropertyName("thermal_status")] public int? ThermalStatus { get; set; }
     [JsonPropertyName("throttle")] public string? Throttle { get; set; }
