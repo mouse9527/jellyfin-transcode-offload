@@ -14,6 +14,7 @@
   "ffprobe": ["ffprobe"],
   "cpu": {"threads": 4, "nice": 10, "affinity": "0-6"},
   "battery": {"read_cmd": ["su", "-c", "dumpsys battery"]},
+  "device": {"source": "push", "stale_s": 90, "min_level_start": 60, "min_level_stop": 30, "require_plugged": true},
   "throttle": {
     "battery_reduce_c": 40, "battery_pause_c": 43, "battery_resume_c": 38.5,
     "cpu_reduce_c": 75, "cpu_pause_c": 85, "cpu_resume_c": 70,

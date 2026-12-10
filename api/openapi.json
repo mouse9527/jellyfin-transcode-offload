@@ -101,6 +101,87 @@
           "404": {"$ref": "#/components/responses/NotFound"}
         }
       }
+    },
+    "/v1/device": {
+      "description": "设备读数推送（可选接口）：手机 worker 在 device.source=push 时由调度服务把 phone-metrics 的读数推过来，worker 不用 root、不读本机传感器。没实现或没开推送的后端回 404。用调用方令牌（调度服务调 worker 用的那个）。",
+      "post": {
+        "operationId": "pushDevice",
+        "summary": "推一份设备读数；只有更新的采样（collected_at 更晚）且判断要用的项齐全才收下并更新过期截止点，同一份采样重复推送不续期",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DeviceReport"}}}
+        },
+        "responses": {
+          "200": {"description": "处理结果（accepted=false 不是错误：重复或缺项的读数照样回 200）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DeviceAck"}}}},
+          "400": {"description": "请求体不合法", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/v1/admin/workers": {
+      "description": "读数转发的状态（调度服务）：每台 worker 最近一次从 phone-metrics 取数的时间、是否新鲜、读数，最近一次推送的结果。只接受管理令牌。",
+      "get": {
+        "operationId": "getWorkersRelay",
+        "summary": "每台 worker 的读数转发状态",
+        "responses": {
+          "200": {"description": "转发状态", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/WorkersRelayStatus"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/v1/admin/workers/{name}/push": {
+      "description": "暂停 / 恢复给某台 worker 推送读数（给「读数过期」演练用，不用动 phone-metrics）。只存在内存里，调度服务重启后恢复推送。只接受管理令牌。",
+      "parameters": [{"name": "name", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}}],
+      "post": {
+        "operationId": "resumePush",
+        "summary": "恢复推送（幂等）",
+        "responses": {
+          "200": {"description": "这台 worker 的转发状态", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/WorkerRelay"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "delete": {
+        "operationId": "pausePush",
+        "summary": "暂停推送（幂等）：worker 收不到新读数，到截止点就进入 device_stale",
+        "responses": {
+          "200": {"description": "这台 worker 的转发状态", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/WorkerRelay"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/v1/admin/holds": {
+      "description": "挂起的任务（调度服务）：同一任务因电量或读数过期被中止的次数到了上限，不再自动派发。挂起的任务对外仍是 state=queued，另带 hold 字段。只接受管理令牌。",
+      "get": {
+        "operationId": "listHolds",
+        "summary": "列出挂起的任务",
+        "responses": {
+          "200": {"description": "挂起清单", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HoldList"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/v1/admin/holds/{id}": {
+      "description": "人工放回队列：去掉挂起，清掉这个任务的电源 / 读数中止次数，任务按正常顺序重新排队。只接受管理令牌。",
+      "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/JobId"}}],
+      "delete": {
+        "operationId": "releaseHold",
+        "summary": "放回队列",
+        "responses": {
+          "200": {"description": "放回后的任务（没有 hold 字段）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"description": "没有这个挂起的任务（code=not_found），或管理接口没有启用", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
     }
   },
   "components": {
@@ -148,7 +229,96 @@
           "cpu_temp_c": {"type": ["number", "null"], "description": "CPU/GPU 温度传感器里最高的一个"},
           "thermal_status": {"type": ["integer", "null"], "minimum": 0, "description": "Android Thermal Status：0 无 … 4 critical"},
           "throttle": {"type": "string", "enum": ["none", "reduced", "paused"], "description": "温控当前档位：不限、降速（只上报）。paused 只为兼容保留，当前 worker 不再暂停 ffmpeg"},
-          "updated_at": {"type": ["string", "null"]}
+          "updated_at": {"type": ["string", "null"]},
+          "plugged": {"oneOf": [{"type": "null"}, {"type": "array", "maxItems": 4, "items": {"type": "string", "enum": ["ac", "usb", "wireless", "dock"]}}], "description": "供电来源；空数组 = 没插电；null = 不知道。插电 = 含 ac 或 usb（不看电流方向）"},
+          "source": {"type": "string", "enum": ["local", "push"], "description": "读数来源：local 本机读；push 调度服务推送（POST /v1/device）"},
+          "collected_at": {"type": ["string", "null"], "description": "最近一份完整读数在源端的采集时间"},
+          "stale": {"type": ["boolean", "null"], "description": "读数是否已过期（null = 还没有读数）"}
+        }
+      },
+      "DeviceReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["collected_at", "age_s", "battery_temp_c", "battery_level", "charging", "plugged", "cpu_temp_c", "thermal_status"],
+        "description": "调度服务推给 worker 的一份设备读数（来自 phone-metrics 的一次采样）",
+        "properties": {
+          "collected_at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$", "description": "源端采样时间（UTC）。只用来判断是不是新采样，不和 worker 的时钟比较"},
+          "age_s": {"type": "number", "minimum": 0, "description": "调度服务读到这份采样时它的年龄（秒，含转发耗时）。worker 的过期截止点 = 收到时刻 + stale_s − age_s"},
+          "battery_temp_c": {"type": ["number", "null"]},
+          "battery_level": {"type": ["integer", "null"], "minimum": 0, "maximum": 100},
+          "charging": {"type": ["boolean", "null"]},
+          "plugged": {"oneOf": [{"type": "null"}, {"type": "array", "maxItems": 4, "items": {"type": "string", "enum": ["ac", "usb", "wireless", "dock"]}}], "description": "供电来源；空数组 = 没插电；null = 不知道。插电 = 含 ac 或 usb（不看电流方向）"},
+          "cpu_temp_c": {"type": ["number", "null"]},
+          "thermal_status": {"type": ["integer", "null"], "minimum": 0}
+        }
+      },
+      "DeviceAck": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accepted", "reason", "stale_in_s", "device"],
+        "properties": {
+          "accepted": {"type": "boolean", "description": "收下了一份新读数（更新了过期截止点）"},
+          "reason": {"type": ["string", "null"], "description": "没收下的原因：not_newer（同一份或更旧的采样）、incomplete:<缺的项>"},
+          "stale_in_s": {"type": ["number", "null"], "description": "离读数过期还有多少秒（≤ 0 = 已过期；null = 还没有读数）"},
+          "device": {"$ref": "#/components/schemas/DeviceStatus"}
+        }
+      },
+      "WorkerRelay": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "metrics_url", "push_enabled", "last_fetch_at", "fetch_error", "fresh", "collected_at", "age_s", "readings", "last_push_at", "push_result", "push_error"],
+        "properties": {
+          "name": {"type": "string"},
+          "metrics_url": {"type": ["string", "null"], "description": "phone-metrics 的地址；null = 这台 worker 不转发读数"},
+          "push_enabled": {"type": "boolean", "description": "false = 管理员暂停了推送（只在内存里，重启后恢复）"},
+          "last_fetch_at": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/Timestamp"}]},
+          "fetch_error": {"type": ["string", "null"]},
+          "fresh": {"type": ["boolean", "null"], "description": "phone-metrics 说这份读数是否新鲜"},
+          "collected_at": {"type": ["string", "null"]},
+          "age_s": {"type": ["number", "null"]},
+          "readings": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/DeviceReport"}], "description": "最近一次取到的完整读数（不新鲜的不转发）"},
+          "last_push_at": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/Timestamp"}]},
+          "push_result": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/DeviceAck"}]},
+          "push_error": {"type": ["string", "null"], "description": "推送失败的原因（只记日志、不影响别的；例如 worker 还没升级时 404）"}
+        }
+      },
+      "WorkersRelayStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["workers"],
+        "properties": {"workers": {"type": "array", "items": {"$ref": "#/components/schemas/WorkerRelay"}}}
+      },
+      "Hold": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["reason", "since", "stops"],
+        "description": "挂起：同一任务因电量或读数过期被中止的次数到了上限，不再自动派发，要人工放回（DELETE /v1/admin/holds/{id}）。挂起的任务 state 仍是 queued",
+        "properties": {
+          "reason": {"type": "string", "description": "最后一次中止的错误码，例如 battery_low、device_stale"},
+          "since": {"$ref": "#/components/schemas/Timestamp"},
+          "stops": {"type": "integer", "minimum": 1, "description": "电源 / 读数中止的累计次数"}
+        }
+      },
+      "HoldList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["holds"],
+        "properties": {
+          "holds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "reason", "since", "stops", "basename"],
+              "properties": {
+                "id": {"$ref": "#/components/schemas/JobId"},
+                "reason": {"type": "string"},
+                "since": {"$ref": "#/components/schemas/Timestamp"},
+                "stops": {"type": "integer", "minimum": 1},
+                "basename": {"type": ["string", "null"], "description": "成品名（看是哪部片）"}
+              }
+            }
+          }
         }
       },
       "StorageSupport": {
@@ -173,7 +343,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "机器可读。常见值：unauthorized, forbidden, draining, bad_request, not_found, fenced, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, source_changed, source_unreachable, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, stalled, verify_failed, upload_failed, thermal, preempted, worker_lost, worker_restarted, cancelled, internal"
+            "description": "机器可读。常见值：unauthorized, forbidden, draining, bad_request, not_found, fenced, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, source_changed, source_unreachable, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, stalled, verify_failed, upload_failed, thermal, battery_low, device_stale, preempted, worker_lost, worker_restarted, cancelled, internal"
           },
           "message": {"type": "string"},
           "retryable": {"type": "boolean"}
@@ -471,6 +641,7 @@
           "dispatching": {"type": "integer", "minimum": 0, "description": "发出了、结果还没确认的派发：正在派的（worker 还没回应），加上服务重启前留下、还没向 worker 核对的（启动后逐条核对：worker 有就接管成 running，没有就收回授权）"},
           "uploads_in_progress": {"type": "integer", "minimum": 0, "description": "正在往存储写的成品上传（http 存储方式）"},
           "queued": {"type": "integer", "minimum": 0, "description": "排队中的任务（drain 时不派，不影响 idle）"},
+          "held": {"type": "integer", "minimum": 0, "description": "其中挂起的任务（含在 queued 里；不影响 idle）"},
           "orphans": {"type": "integer", "minimum": 0, "description": "worker 上待取消的旧任务（失联换机、取消后还没停下、派发结果不明）；worker 确认已到终态或没有这个任务才移除，之前一律算不空闲"},
           "active_jobs": {
             "type": "array",
@@ -503,7 +674,8 @@
           "assigned_to": {"type": ["string", "null"], "description": "实际执行的后端（调度服务填手机名，worker 填自己）"},
           "progress": {"$ref": "#/components/schemas/Progress"},
           "error": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/ErrorBody"}]},
-          "result": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/JobResult"}]}
+          "result": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/JobResult"}]},
+          "hold": {"$ref": "#/components/schemas/Hold", "description": "只有挂起的任务才有（state 仍是 queued）；旧调用方可以忽略"}
         }
       }
     }

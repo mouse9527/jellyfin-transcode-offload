@@ -312,14 +312,14 @@ class RetryThreads(unittest.TestCase):
 class Sensors(unittest.TestCase):
     def test_dumpsys_battery(self):
         out = "Current Battery Service state:\n  AC powered: true\n  status: 4\n  level: 63\n  temperature: 478\n"
-        self.assertEqual(tow_worker.parse_battery(out), {"temp_c": 47.8, "level": 63, "charging": False})
+        self.assertEqual(tow_worker.parse_battery(out), {"temp_c": 47.8, "level": 63, "charging": False, "plugged": ["ac"]})
 
     def test_termux_battery_status(self):
         out = '{"health": "GOOD", "percentage": 81, "plugged": "PLUGGED_AC", "status": "CHARGING", "temperature": 36.4}'
-        self.assertEqual(tow_worker.parse_battery(out), {"temp_c": 36.4, "level": 81, "charging": True})
+        self.assertEqual(tow_worker.parse_battery(out), {"temp_c": 36.4, "level": 81, "charging": True, "plugged": ["ac"]})
 
     def test_garbage(self):
-        self.assertEqual(tow_worker.parse_battery("nope"), {"temp_c": None, "level": None, "charging": None})
+        self.assertEqual(tow_worker.parse_battery("nope"), {"temp_c": None, "level": None, "charging": None, "plugged": None})
 
     def test_ffmpeg_version(self):
         self.assertEqual(tow_worker.parse_ffmpeg_version("ffmpeg version 9.1 Copyright (c) 2000-2026"), "9.1")

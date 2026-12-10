@@ -11,14 +11,16 @@
       "url": "http://192.168.10.225:8765",
       "token_env": "TOW_WORKER_TOKEN_MOUSE_MI_14",
       "enabled": true,
-      "storage": "http"
+      "storage": "http",
+      "metrics_url": "http://phone-metrics.phone-metrics.svc/api/v1/phones/mouse-mi-14"
     },
     {
       "name": "sakura-mi-14",
       "url": "http://192.168.10.234:8765",
       "token_env": "TOW_WORKER_TOKEN_SAKURA_MI_14",
       "enabled": false,
-      "storage": "http"
+      "storage": "http",
+      "metrics_url": "http://phone-metrics.phone-metrics.svc/api/v1/phones/sakura-mi-14"
     }
   ],
   "path_map": [
@@ -29,6 +31,9 @@
   ],
   "max_attempts": 3,
   "max_thermal_stops": 3,
+  "max_power_aborts": 2,
+  "metrics": {"poll_s": 15, "timeout_s": 5},
+  "space": {"min_free_bytes": 1099511627776, "log_every_s": 600},
   "tick_s": 5,
   "health_s": 60,
   "lost_after_s": 900,

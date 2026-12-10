@@ -17,12 +17,19 @@
   同一部片因过热被停过的，再派到这台手机时解码线程减半（retry_threads_halving）。设备状态在 capabilities.device 和进度里报；
 - 看门狗：ffmpeg 进度 watchdog.stall_s 秒不动就判卡死，停止任务（stalled，可重试）；
 - 和 mobile-mcp 互斥：mutex.check_cmd 有输出就不接任务；跑的过程中出现就停（preempted，可重试）；
-- 手动暂停：state_dir 下有 `paused` 文件就不接新任务。
+- 手动暂停：state_dir 下有 `paused` 文件就不接新任务；
+- 设备读数（device）：source=local 时自己读（电池、温度传感器、Thermal Status）；source=push 时不读本机，
+  由调度服务从 phone-metrics 取来推给本机（POST /v1/device），不需要 root。每份读数有一个截止点
+  （收到时刻 + stale_s − 源端读数的年龄），过了截止点没有新读数就是「读数过期」：不接任务，正在跑的任务中止（device_stale，可重试）。
+  冷启动还没有读数时不接任务（device_unknown）；
+- 电量规则（device.min_level_start / min_level_stop / require_plugged）：插电（ac 或 usb 供电，不看电流方向）且电量 ≥ start 才接任务；
+  跑的过程中电量 ≤ stop 就中止（battery_low，可重试）；拔电不中止正在跑的任务，只是不接新任务。
 
 用法：python tow_worker.py --config ~/.config/tow/worker.json
 """
 
 import argparse
+import calendar
 import copy
 import glob
 import json
@@ -88,6 +95,14 @@ DEFAULT_CONFIG = {
     # 电池：read_cmd 的输出可以是 termux-battery-status 的 JSON 或 dumpsys battery 的文本；
     # 没配 read_cmd 时读 sysfs_dir（temp 是 0.1°C、capacity、status）
     "battery": {"read_cmd": None, "sysfs_dir": "/sys/class/power_supply/battery", "required": True},
+    # 设备读数的来源和电量规则（见文件头）。默认 local、不启用电量规则，和旧版行为一致；手机部署时配 push + 60/30 + require_plugged
+    "device": {
+        "source": "local",           # local：本机读；push：只用调度服务推来的读数（POST /v1/device）
+        "stale_s": 90.0,             # 读数从源端采集起超过这么久没有新的就算过期
+        "min_level_start": None,     # 电量 ≥ 这个值才接任务（None = 不看）
+        "min_level_stop": None,      # 跑的过程中电量 ≤ 这个值就中止（None = 不看）
+        "require_plugged": False,    # 插电（ac / usb）才接任务
+    },
     # 温控档位（°C）。Owner 2026-12-10：温控以电池温度为准；电池长时间高于 45°C 会停充（M-707 实测 47.8°C 停充）
     # *_pause_c / status_pause 沿用旧名字，现在的意思是「过热：持续 hot_confirm_s 就停止任务、交回重排」，不再暂停 ffmpeg。
     # 旧配置里的 reduce_duty / duty_period_s / max_pause_s 不再使用（留着也不报错）。
@@ -205,9 +220,13 @@ def read_thermal_status(tcfg):
     return int(m.group(1)) if m else None
 
 
+PLUG_SOURCES = ("ac", "usb", "wireless", "dock")
+
+
 def parse_battery(text):
-    """termux-battery-status 的 JSON 或 dumpsys battery 的文本 -> {"temp_c", "level", "charging"}（读不到的为 None）。"""
-    out = {"temp_c": None, "level": None, "charging": None}
+    """termux-battery-status 的 JSON 或 dumpsys battery 的文本 -> {"temp_c", "level", "charging", "plugged"}（读不到的为 None）。
+    plugged 是供电来源列表（ac / usb / wireless / dock），空列表 = 没插电。"""
+    out = {"temp_c": None, "level": None, "charging": None, "plugged": None}
     text = text or ""
     try:
         d = json.loads(text)
@@ -220,6 +239,9 @@ def parse_battery(text):
         out["level"] = int(lvl) if isinstance(lvl, (int, float)) else None
         st = str(d.get("status") or "").upper()
         out["charging"] = st in ("CHARGING", "FULL") if st else None
+        pl = str(d.get("plugged") or "").upper()
+        if pl:
+            out["plugged"] = [x for x in PLUG_SOURCES if pl == "PLUGGED_" + x.upper()]
         return out
     m = re.search(r"^\s*temperature:\s*(-?\d+)", text, re.M)
     if m:
@@ -230,14 +252,17 @@ def parse_battery(text):
     m = re.search(r"^\s*status:\s*(\d+)", text, re.M)
     if m:
         out["charging"] = int(m.group(1)) in (2, 5)       # BatteryManager: 2 充电中、5 已充满；4 = 插着但没在充（例如过热停充）
+    powered = {k.lower(): v == "true" for k, v in re.findall(r"^\s*(AC|USB|Wireless|Dock) powered:\s*(true|false)", text, re.M)}
+    if powered:
+        out["plugged"] = [x for x in PLUG_SOURCES if powered.get(x)]
     return out
 
 
 def read_battery(bcfg):
     if bcfg.get("read_cmd"):
         rc, out = run_cmd(bcfg["read_cmd"])
-        return parse_battery(out) if rc == 0 else {"temp_c": None, "level": None, "charging": None}
-    res = {"temp_c": None, "level": None, "charging": None}
+        return parse_battery(out) if rc == 0 else {"temp_c": None, "level": None, "charging": None, "plugged": None}
+    res = {"temp_c": None, "level": None, "charging": None, "plugged": None}
     d = bcfg.get("sysfs_dir")
     if not d:
         return res
@@ -305,6 +330,72 @@ def decide_throttle(prev, readings, t, stop_c):
     if prev in ("reduced", "hot") and not cool:
         return "reduced", "降温中（滞回）"
     return "none", ""
+
+
+def is_plugged(plugged):
+    """插电 = ac 或 usb 供电。不看电流方向：acc 在 75–80% 主动停充时电流不在充电方向，仍算插电。"""
+    return bool(plugged) and any(p in ("ac", "usb") for p in plugged)
+
+
+def power_rules_on(dcfg):
+    return dcfg.get("min_level_start") is not None or dcfg.get("min_level_stop") is not None
+
+
+def iso_epoch(s):
+    """"2026-12-10T08:00:00Z" / "2026-12-10T08:00:00.123Z" -> UTC 秒（float）。格式不对抛 ValueError。"""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?Z$", s or "")
+    if not m:
+        raise ValueError("时间格式不对：%r" % (s,))
+    return calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")) + float(m.group(2) or 0)
+
+
+def sample_missing(readings, dcfg, battery_required):
+    """这份读数缺了判断要用的项就返回缺的项名；缺项的读数不算新读数（读不到不能当成「不热」「电量够」）。"""
+    missing = []
+    if battery_required and readings.get("battery_temp_c") is None:
+        missing.append("battery_temp_c")
+    if power_rules_on(dcfg) and readings.get("battery_level") is None:
+        missing.append("battery_level")
+    if dcfg.get("require_plugged") and readings.get("plugged") is None:
+        missing.append("plugged")
+    return missing
+
+
+def sample_deadline(received, age_s, stale_s):
+    """唯一截止点：本机收到的时刻 + (stale_s − 源端读数的年龄)。只用本机时钟和读数年龄，不比较两边的时钟。"""
+    return received + float(stale_s) - max(0.0, float(age_s or 0))
+
+
+def device_gate(sample, now, dcfg):
+    """读数和电量规则下不接任务的原因（空列表 = 可以接）。sample 为 None 表示还没有读数（冷启动）。"""
+    if sample is None:
+        return ["device_unknown"]
+    if now >= sample["deadline"]:
+        return ["device_stale"]
+    r = sample["readings"]
+    out = []
+    start = dcfg.get("min_level_start")
+    level = r.get("battery_level")
+    if start is not None and (level is None or level < int(start)):
+        out.append("battery_low:%s%%" % ("?" if level is None else level))
+    if dcfg.get("require_plugged") and not is_plugged(r.get("plugged")):
+        out.append("unplugged")
+    return out
+
+
+def device_abort(sample, now, dcfg):
+    """跑的过程中要不要中止：返回 (错误码, 说明) 或 None。拔电不中止（继续跑到电量 ≤ min_level_stop）。"""
+    if sample is None or now >= sample["deadline"]:
+        return "device_stale", "设备读数过期（超过 %d 秒没有新读数），已停止并交回重新排队" % int(float(dcfg["stale_s"]))
+    stop = dcfg.get("min_level_stop")
+    level = sample["readings"].get("battery_level")
+    if stop is not None and level is not None and level <= int(stop):
+        return "battery_low", "电量 %d%% 到下限 %d%%，已停止并交回重新排队" % (level, int(stop))
+    return None
+
+
+def _empty_readings():
+    return {"battery_temp_c": None, "battery_level": None, "charging": None, "plugged": None, "cpu_temp_c": None, "thermal_status": None}
 
 
 def retry_threads(cpu_cfg, throttle_cfg, thermal_stops, cpu_count=None):
@@ -708,6 +799,8 @@ class Worker:
         self.current = None
         self.stopping = False
         self.throttle = "none"
+        self.clock = time.monotonic     # 读数截止点用本机单调时钟（测试里可以换掉）
+        self.sample = None              # 最近一份完整的读数：{"readings", "collected_at", "collected_epoch", "received_at", "deadline"}
         self.device = {"battery_temp_c": None, "battery_level": None, "charging": None, "cpu_temp_c": None,
                        "thermal_status": None, "throttle": "none", "updated_at": None}
         self._tools = None
@@ -800,25 +893,83 @@ class Worker:
             out.append("upload")
         return {"source": src, "output": out}
 
+    def _push_mode(self):
+        return self.cfg["device"].get("source") == "push"
+
     def read_device(self):
-        """读一次电池、CPU 温度和 Thermal Status，更新 self.device，返回温控用的读数。"""
+        """拿一次温控和电量规则用的读数（battery_temp_c / cpu_temp_c / thermal_status / battery_level / plugged / charging）。
+        local：读本机，读全了就记成一份新读数（年龄 0）；push：不读本机，返回最近一次推来的读数（没有就全是 None）。"""
+        if self._push_mode():
+            with self.lock:
+                return dict(self.sample["readings"]) if self.sample else _empty_readings()
         bat = read_battery(self.cfg["battery"])
+        cpu = read_max_temp_c(self.cfg["thermal"])
         readings = {
             "battery_temp_c": bat["temp_c"],
-            "cpu_temp_c": read_max_temp_c(self.cfg["thermal"]),
+            "battery_level": bat["level"],
+            "charging": bat["charging"],
+            "plugged": bat.get("plugged"),
+            "cpu_temp_c": None if cpu is None else round(cpu, 1),
             "thermal_status": read_thermal_status(self.cfg["thermal"]),
         }
+        now = self.clock()
         with self.lock:
-            self.device = {
-                "battery_temp_c": readings["battery_temp_c"],
-                "battery_level": bat["level"],
-                "charging": bat["charging"],
-                "cpu_temp_c": None if readings["cpu_temp_c"] is None else round(readings["cpu_temp_c"], 1),
-                "thermal_status": readings["thermal_status"],
-                "throttle": self.throttle,
-                "updated_at": tow_api.utc_now(),
-            }
+            if not sample_missing(readings, self.cfg["device"], self.cfg["battery"].get("required")):
+                self.sample = {"readings": readings, "collected_at": tow_api.utc_now(), "collected_epoch": None,
+                               "received_at": tow_api.utc_now(), "deadline": sample_deadline(now, 0, self.cfg["device"]["stale_s"])}
+            self._set_device(readings, tow_api.utc_now())
         return readings
+
+    def _set_device(self, readings, updated_at):
+        self.device = {
+            "battery_temp_c": readings.get("battery_temp_c"),
+            "battery_level": readings.get("battery_level"),
+            "charging": readings.get("charging"),
+            "cpu_temp_c": readings.get("cpu_temp_c"),
+            "thermal_status": readings.get("thermal_status"),
+            "throttle": self.throttle,
+            "updated_at": updated_at,
+            "plugged": readings.get("plugged"),
+        }
+
+    def device_status(self):
+        """capabilities.device：最近的读数，加上来源、源端采集时间、是否过期。"""
+        now = self.clock()
+        with self.lock:
+            dev = dict(self.device, throttle=self.throttle, source=self.cfg["device"].get("source") or "local")
+            dev["collected_at"] = self.sample["collected_at"] if self.sample else None
+            dev["stale"] = None if self.sample is None else now >= self.sample["deadline"]
+        return dev
+
+    def push_device(self, report):
+        """POST /v1/device：调度服务推来的读数（只在 device.source=push 时接收）。
+        只有比上一份新（collected_at 更晚）、而且判断要用的项都在的读数才算新读数，才更新截止点；
+        同一份采样被重复推送不续期。返回 (200, 结果)。"""
+        dcfg = self.cfg["device"]
+        if not self._push_mode():
+            raise tow_api.ApiError(404, "not_found", "这台 worker 不收推送的读数（device.source 不是 push）")
+        try:
+            epoch = iso_epoch(report["collected_at"])
+        except ValueError as e:
+            raise tow_api.ApiError(400, "bad_request", str(e))
+        readings = {k: report.get(k) for k in ("battery_temp_c", "battery_level", "charging", "plugged", "cpu_temp_c", "thermal_status")}
+        missing = sample_missing(readings, dcfg, self.cfg["battery"].get("required"))
+        now = self.clock()
+        with self.lock:
+            prev = self.sample
+            if missing:
+                accepted, reason = False, "incomplete:" + ",".join(missing)
+            elif prev is not None and prev["collected_epoch"] is not None and epoch <= prev["collected_epoch"]:
+                accepted, reason = False, "not_newer"
+            else:
+                accepted, reason = True, None
+                self.sample = {"readings": readings, "collected_at": report["collected_at"], "collected_epoch": epoch,
+                               "received_at": tow_api.utc_now(),
+                               "deadline": sample_deadline(now, report.get("age_s"), dcfg["stale_s"])}
+                self._set_device(readings, tow_api.utc_now())
+                self._health_cache = (0.0, None)
+            stale_in = None if self.sample is None else round(self.sample["deadline"] - now, 1)
+        return 200, {"accepted": accepted, "reason": reason, "stale_in_s": stale_in, "device": self.device_status()}
 
     # ---------------------------------------------------------- 健康
 
@@ -858,10 +1009,15 @@ class Worker:
                 healthy = False
                 reasons.append("no_storage")
             readings = self.read_device()
-            if readings["battery_temp_c"] is None and self.cfg["battery"].get("required"):
+            if not self._push_mode() and readings["battery_temp_c"] is None and self.cfg["battery"].get("required"):
                 healthy = False
                 reasons.append("battery_unreadable")
             accepting = healthy
+            with self.lock:
+                gate = device_gate(self.sample, self.clock(), self.cfg["device"])
+            if gate:
+                accepting = False
+                reasons.extend(gate)
             if os.path.exists(os.path.join(self.cfg["state_dir"], "paused")):
                 accepting = False
                 reasons.append("paused")
@@ -905,7 +1061,7 @@ class Worker:
         with self.lock:
             running = 1 if self.current else 0
             queued = self._queued_count()
-            device = dict(self.device, throttle=self.throttle)
+        device = self.device_status()
         caps.update({
             "api_version": tow_api.API_VERSION,
             "implementation": "tow-worker",
@@ -1350,7 +1506,15 @@ class Worker:
                 now = time.time()
                 if now >= next_thermal:
                     next_thermal = now + float(tcfg["poll_s"])
-                    new, why = decide_throttle(level, self.read_device(), th, tcfg["stop_c"])
+                    readings = self.read_device()
+                    # 先看读数和电量：读数过期（或者一直没读全）、电量到下限就中止。读不到的温度不能当成「不热」
+                    with self.lock:
+                        abort = device_abort(self.sample, self.clock(), self.cfg["device"])
+                    if abort:
+                        stop_reason = JobFailure(abort[0], abort[1], True)
+                        tow_api.log("任务 %s：%s" % (job["id"], abort[1]))
+                        break
+                    new, why = decide_throttle(level, readings, th, tcfg["stop_c"])
                     if new == "stop":
                         stop_reason = JobFailure("thermal", why + "，已停止", True)
                         break

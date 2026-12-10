@@ -8,10 +8,13 @@
 | 并发 | 每台手机 1 个：只派给健康、`accepting`、本服务没有派过活、也没有待取消旧任务的 worker；总并发 = 启用的 worker 数 |
 | 健康检查 | 每 `health_s`（60s）`GET /v1/capabilities`；能力声明存库，手机离线时仍按上次的能力判断 422 |
 | 选机 | 能做这个目标的空闲 worker 里，优先没在这部片上失败过的；只剩失败过的也派（单台降级）；都离线就排队 |
-| 重试 | worker 报可重试失败就重新排队、换机；`ffmpeg_failed` / `verify_failed` / `stalled`（worker 看门狗判卡死）等计次数（`max_attempts`=3），`thermal`、`preempted`、`worker_lost`、`worker_restarted`、`busy`、`output_busy`、`no_space` 不计；不可重试的直接失败。`thermal` 另外单独计次：同一任务因过热被停 `max_thermal_stops`（默认 3，0 = 不限）次就失败、不再自动重排（worker 过热会停掉任务从头转，不设上限一部总转不完的长片会一直重排）；同优先级里过热停过的往后排，停过次数少的先派，所以单台手机时后面的片不会被它一直挡住。改任务状态和写过热计数在同一个 SQLite 事务里，中途失败或重启都不会漏计、也不会重复计 |
+| 重试 | worker 报可重试失败就重新排队、换机；`ffmpeg_failed` / `verify_failed` / `stalled`（worker 看门狗判卡死）等计次数（`max_attempts`=3），`thermal`、`battery_low`、`device_stale`、`preempted`、`worker_lost`、`worker_restarted`、`busy`、`output_busy`、`no_space` 不计；不可重试的直接失败。`thermal` 另外单独计次：同一任务因过热被停 `max_thermal_stops`（默认 3，0 = 不限）次就失败、不再自动重排（worker 过热会停掉任务从头转，不设上限一部总转不完的长片会一直重排）；同优先级里过热停过的往后排，停过次数少的先派，所以单台手机时后面的片不会被它一直挡住。改任务状态和写过热计数在同一个 SQLite 事务里，中途失败或重启都不会漏计、也不会重复计 |
 | 失联 | 跑着的任务 `lost_after_s`（15 分钟）查不到就重新排队，旧任务记进「待取消」，worker 回来后先 `DELETE` 掉、确认停下（终态或 404）再派新活。派发超时 / 断线 / 5xx（结果不明）同样记进「待取消」 |
 | 存储方式 | 按 worker 配置 `storage`：`path`（worker 自己挂 NAS，走下一行的路径映射）或 `http`（worker 不挂 NAS，见下面「http 存储方式」）。worker 能力里没有对应的 `storage.source` 就判不健康（`storage_mismatch:<方式>`）。调用方只能用 `source.path` / `output.directory`，传 `uri` / `upload` 回 422 |
-| 设备状态 | worker 能力里的 `device`（电池 / CPU 温度、电量、充电、温控档位）和 `ffmpeg_version` 原样转进 `capabilities.workers[]`，插件队列页显示 |
+| 设备状态 | worker 能力里的 `device`（电池 / CPU 温度、电量、充电、插电来源 `plugged`、读数来源和是否过期、温控档位）和 `ffmpeg_version` 原样转进 `capabilities.workers[]`，插件队列页显示 |
+| 读数转发 | worker 配了 `metrics_url`（phone-metrics 的 `/api/v1/phones/<名字>`）就每 `metrics.poll_s`（15s）取一次，新鲜的推给 worker（`POST /v1/device`）。失败只记日志和状态。见下面「读数转发」 |
+| 电源 / 读数中止 | `battery_low`、`device_stale` 不计失败次数，但单独计次（`power_aborts`）：排序时和过热次数相加，同优先级里被打断少的先派；同一任务到 `max_power_aborts`（默认 2，0 = 不挂起）次就**挂起**：不再自动派，对外仍是 `queued`，另带 `hold`；管理接口放回。见下面「挂起」 |
+| 空间 | `space.min_free_bytes` > 0 时，派单前看成品目录（按 `local_path_map` 映射成本服务的挂载路径）的剩余空间：要 ≥ 门槛 + 预估成品大小（原片大小：请求里的 `size_bytes`，没有就看文件），不够或查不了就留在队里，每 `log_every_s` 记一次日志。部署用 1 TiB |
 | 路径映射 | `path_map` 最长前缀：`/media/videostation` ↔ `/mnt/nas/VideoStation`（可按 worker 覆盖）；`..` 跳出映射目录的路径拒绝；映射不了 400 `path_not_mapped` |
 | 优先级 | `priority` 大的先派，其次按提交时间 |
 | 暂停 / 时间窗 | 配置 `paused: true` 只排队不派（改了要重启，也不挡提交）；`dispatch_windows: ["00:00-08:00"]` 只在窗口内派（本地时间，容器 `TZ=Asia/Shanghai`） |
@@ -137,8 +140,38 @@ curl -fsS -X DELETE -H "$AUTH" "$TOW/v1/admin/drain"
 drain 挡不住的：直接 `kubectl exec` 进调度服务改库、或手动往 NAS 写文件。手机上的 worker 自己不知道 drain（drain 只在调度服务），
 它只能经调度服务的一次性授权读写 NAS；手机上可能还在跑的任务都算在 `dispatching` / `orphans` 里，确认之前不报空闲。
 
+## 读数转发（M-747）
+
+手机 worker 配 `device.source: "push"` 时不读本机传感器（不要 root），只认调度服务推来的读数。调度服务按 `workers[].metrics_url` 取 phone-metrics：
+
+- `fresh=false`、没有电池读数或 `collected_at` 不对的不推（worker 收不到新读数，到截止点自己进入 `device_stale`）；
+- 推的读数带源端采样时间 `collected_at` 和年龄 `age_s`（phone-metrics 的 `age_seconds` + 转发耗时）。worker 只在采样比上一份新时更新截止点
+  （收到时刻 + `stale_s` − `age_s`），同一份采样重复推送不续期；
+- 推送失败（worker 没升级回 404、连不上）只记日志，同一种失败原因变了才再记。
+
+| 管理接口（管理令牌） | 用途 |
+|---|---|
+| `GET /v1/admin/workers` | 每台：`metrics_url`、`push_enabled`、最近一次取数时间和错误、`fresh`、`collected_at`、`age_s`、读数、最近一次推送时间、结果（worker 的回应）和错误 |
+| `DELETE /v1/admin/workers/{name}/push` | 暂停推送（读数过期演练用，不动 phone-metrics）：照常取数，不推；worker 到截止点进入 `device_stale` |
+| `POST /v1/admin/workers/{name}/push` | 恢复推送。开关只在内存里，重启后恢复为推送 |
+
+## 挂起（M-747）
+
+- 进入：同一任务被 worker 以 `battery_low` / `device_stale` 中止，累计到 `max_power_aborts` 次。记在 `holds` 表，`jobs.state` 仍是 `queued`。
+- 对外：`GET /v1/jobs/{id}` 是 `state: "queued"` 加 `hold: {reason, since, stops}`；`error` 里是上次中止的原因。v1 的状态枚举没变，0.1.0.0 插件按排队处理。
+- 派单跳过挂起的任务；挂起不算 running，不影响 drain 的 `idle` / `drained`（`DrainStatus.held` 只报告）。
+- `GET /v1/admin/holds` 列出挂起的任务（id、原因、起始时间、次数、成品名）；`DELETE /v1/admin/holds/{id}` 放回：去掉挂起、中止次数清零、回到正常排序。
+  调用方 `DELETE /v1/jobs/{id}` 取消挂起的任务时挂起一起去掉。
+- 计次、重排、挂起在同一个事务里，写失败时整体回滚（任务仍是 running，下一轮再看到这次中止只计一次）。
+
+**回退到 `617364b` 的调度服务**：新表（`holds`、`power_aborts` 等）旧代码不读，库可以原样保留，旧版能打开（CI 里用原样拷贝的旧代码测过，
+见 `tests/test_scheduler_compat.py`）。但旧版看不到挂起：**挂起的任务会变回普通排队任务、会被派出去**。所以回退时先用 `paused: true` 冻结启动旧版，
+回退前用 `GET /v1/admin/holds` 导出清单，再决定保留还是取消。新版也能打开旧版写的库（新表 `CREATE TABLE IF NOT EXISTS`，不用迁移）。
+
 测试：`tests/test_scheduler_contract.py`（契约测试，后面接两台假手机，含 drain 那组）、`tests/test_scheduler.py`（上表每一行）、
 `tests/test_scheduler_drain.py`（drain：拒绝新提交且不入库、和提交互斥、不派单、跑着的跑完、失败重排后不派、重启后保持、正在派 / 上传 / 待取消旧任务算不空闲、
 派发途中重启后接管且不报空闲、派发结果写库失败后保留记录并接管、重启前留下的派发核对（DELETE 404 fenced 收回授权并封住 id、问不到转待取消）、旧版 worker 只回普通 404 时一直不报空闲（含原提交随后入队、被取消到终态后才放行）、
 超时后 404 先返回而原提交后到也入不了队、取消后手机没停下和手机失联都不算空闲、管理令牌）、
-`tests/test_scheduler_http.py`（http 存储方式：假手机真的走存储协议读原片和字幕、传回成品；没收到成品不认成功；授权收回；调用方不能指定存储）。
+`tests/test_scheduler_http.py`（http 存储方式：假手机真的走存储协议读原片和字幕、传回成品；没收到成品不认成功；授权收回；调用方不能指定存储）、
+`tests/test_scheduler_unattended.py`（电源 / 读数中止让位、挂起、放回、挂起不影响 drain、排序、事务回滚、空间检查、读数转发端到端和管理接口）、
+`tests/test_scheduler_compat.py`（和 `617364b` 互相打开对方的库）。

@@ -33,6 +33,21 @@
   派发结果没落库（例如写库失败）时待确认记录保留，下一轮向 worker 核对，之前不算空闲。`drained` = 打开且空闲：此刻没有任务在跑或在动存储，关闭之前也不会有新任务开始。
   `queued` 只报告，不影响空闲。`POST` 返回之后不会再有新任务入库或开始派发（和提交、派发用同一把锁）。
 
+## 设备读数推送（可选接口，M-747）
+- `POST /v1/device`（调用方令牌）：手机 worker 配 `device.source: "push"` 时，由调度服务把 phone-metrics 的读数推过来（`DeviceReport`）。
+  没实现或没开推送的后端回 404。回 `DeviceAck`：`accepted`（是不是一份新读数）、`reason`（`not_newer` / `incomplete:<缺的项>`）、`stale_in_s`、当前 `device`。
+- **唯一截止点**：只有 `collected_at` 比上一份晚、判断要用的项都在的读数才收下，截止点 = worker 收到的时刻 + `stale_s`（90）− `age_s`。
+  只用 worker 本机的单调时钟和读数年龄，不比较两边的时钟。同一份采样重复推送不续期；`age_s ≥ stale_s` 收到就算过期。
+- worker 的状态（`capabilities.health_reasons`）：还没有读数 `device_unknown`；过了截止点 `device_stale`；电量 < `min_level_start` `battery_low:NN%`；
+  没插电（`plugged` 里没有 `ac` / `usb`，不看电流方向）`unplugged`。这几种都是 healthy、不接任务。
+- 跑的过程中：过了截止点就中止（`device_stale`），电量 ≤ `min_level_stop` 就中止（`battery_low`），都可重试；拔电不中止。
+- `DeviceStatus` 新增可选字段 `plugged`（供电来源数组，空 = 没插电，null = 不知道）、`source`（`local` / `push`）、`collected_at`、`stale`。
+
+## 挂起（调度服务，M-747）
+- 同一任务因 `battery_low` / `device_stale` 中止到上限次数就挂起：**`state` 仍是 `queued`**（状态枚举不变），另带可选字段 `hold: {reason, since, stops}`。
+  不认识 `hold` 的调用方照排队处理即可。挂起的任务不会自动派出，要管理员 `DELETE /v1/admin/holds/{id}` 放回；`GET /v1/admin/holds` 列清单。
+- 读数转发的状态和暂停 / 恢复推送：`GET /v1/admin/workers`、`DELETE` / `POST /v1/admin/workers/{name}/push`（见 python/SCHEDULER.md）。
+
 ## 错误码
 | code | HTTP / 场景 | retryable |
 |---|---|---|
@@ -56,6 +71,7 @@
 | `ffmpeg_failed` / `verify_failed` | 任务失败：编码失败 / 成品校验不过 | 是 |
 | `stalled` | 任务失败：ffmpeg 进度长时间不动（看门狗判卡死，已停止） | 是 |
 | `thermal` / `preempted` | 任务失败：过热持续或到硬上限（worker 已停止任务，不暂停） / 被 mobile-mcp 抢占 | 是 |
+| `battery_low` / `device_stale` | 任务失败：电量到下限 / 设备读数过期（worker 已停止任务）；调度服务不计失败次数，但同一任务到上限次数就挂起 | 是 |
 | `worker_lost` / `worker_restarted` | 任务失败：失联 / worker 重启 | 是 |
 | `cancelled` | 被取消 | 否 |
 
