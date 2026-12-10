@@ -1,0 +1,66 @@
+{
+  "api_version": "1",
+  "implementation": "tow-worker",
+  "instance": "sakura-mi-14",
+  "healthy": true,
+  "accepting": false,
+  "health_reasons": [
+    "busy"
+  ],
+  "max_concurrency": 1,
+  "running": 1,
+  "queued": 0,
+  "containers": [
+    "mp4"
+  ],
+  "video": [
+    {
+      "codec": "hevc",
+      "profiles": [
+        "main",
+        "main10"
+      ],
+      "max_level": "5.1",
+      "max_width": 3840,
+      "max_height": 2160,
+      "dynamic_ranges": [
+        "sdr",
+        "hdr10"
+      ],
+      "rate_controls": [
+        "cbr",
+        "vbr"
+      ],
+      "max_bitrate_kbps": 40000
+    }
+  ],
+  "audio": [
+    {
+      "codec": "aac",
+      "max_channels": 6,
+      "max_bitrate_kbps": 512
+    }
+  ],
+  "subtitle_modes": [
+    "sidecar_text",
+    "drop"
+  ],
+  "storage": {
+    "source": [
+      "http"
+    ],
+    "output": [
+      "upload"
+    ]
+  },
+  "ffmpeg_version": "9.1",
+  "device": {
+    "battery_temp_c": 41.2,
+    "battery_level": 76,
+    "charging": true,
+    "cpu_temp_c": 71.5,
+    "thermal_status": 0,
+    "throttle": "none",
+    "updated_at": "2026-12-10T03:30:12Z"
+  }
+}
