@@ -346,10 +346,6 @@ public sealed class OffloadEngine : IDisposable
                             {
                                 Ledger.SetFlag(e.SourcePath, "default_is_source", e.Hits, now);
                             }
-                            else if (d == LinkDecision.GroupedDefaultNotOutput)
-                            {
-                                Ledger.SetFlag(e.SourcePath, "default_not_output", e.Hits, now);
-                            }
                             else if (e.State == EntryState.Done)
                             {
                                 Ledger.ClearFlag(e.SourcePath);
@@ -424,11 +420,22 @@ public sealed class OffloadEngine : IDisposable
                     e.UpdatedUtc = now;
                     e.Notes.Add("对账发现版本链接丢了，重新挂");
                 }
-                else if (Config.PreferOutputAsDefault && !facts.DefaultIsOutput)
+                else
                 {
-                    e.State = EntryState.AwaitingLink;
-                    e.UpdatedUtc = now;
-                    e.Notes.Add("对账发现默认播放的不是成品，重新检查");
+                    // 已归组：按现状复核默认播放的标记。默认不是成品（Owner 已接受）就补上 default_is_source，变成成品了就清掉；状态保持完成
+                    var d = VersionLinkPlanner.Decide(facts);
+                    if (d == LinkDecision.GroupedSourceDefault && e.ErrorCode != "default_is_source")
+                    {
+                        JobStateMachine.ApplyLink(e, d, now);
+                        Ledger.SetFlag(e.SourcePath, "default_is_source", e.Hits, now);
+                        e.Notes.Add("对账发现默认播放的不是成品（已接受），标 default_is_source");
+                    }
+                    else if (d == LinkDecision.AlreadyGrouped && e.ErrorCode == "default_is_source")
+                    {
+                        JobStateMachine.ApplyLink(e, d, now);
+                        Ledger.ClearFlag(e.SourcePath);
+                        e.Notes.Add("对账发现默认播放已经是成品，清掉 default_is_source");
+                    }
                 }
             }
 

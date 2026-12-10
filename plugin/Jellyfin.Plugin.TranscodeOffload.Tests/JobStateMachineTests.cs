@@ -180,8 +180,7 @@ public class JobStateMachineTests
     [InlineData(LinkDecision.LinkSourcePrimary, EntryState.Done, "source_primary")]
     [InlineData(LinkDecision.SourceMissing, EntryState.Failed, null)]
     [InlineData(LinkDecision.Conflict, EntryState.Failed, null)]
-    [InlineData(LinkDecision.GroupedSourceDefault, EntryState.AwaitingLink, null)]
-    [InlineData(LinkDecision.GroupedDefaultNotOutput, EntryState.AwaitingLink, null)]
+    [InlineData(LinkDecision.GroupedSourceDefault, EntryState.Done, "jellyfin")]
     public void LinkOutcomes(LinkDecision d, EntryState state, string? mode)
     {
         var e = Build.Entry();
@@ -192,25 +191,16 @@ public class JobStateMachineTests
     }
 
     [Fact]
-    public void DefaultNotOutputIsNotTheApprovedException()
-    {
-        var e = Build.Entry();
-        e.State = EntryState.AwaitingLink;
-        JobStateMachine.ApplyLink(e, LinkDecision.GroupedDefaultNotOutput, Now);
-        Assert.Equal((EntryState.AwaitingLink, "default_not_output"), (e.State, e.ErrorCode));
-        Assert.DoesNotContain("改名成", e.ErrorMessage);
-    }
-
-    [Fact]
     public void SourceDefaultIsReportedThenClearedOnceFixed()
     {
         var e = Build.Entry();
         e.State = EntryState.AwaitingLink;
         JobStateMachine.ApplyLink(e, LinkDecision.GroupedSourceDefault, Now);
-        Assert.Equal((EntryState.AwaitingLink, "default_is_source"), (e.State, e.ErrorCode));
+        // Owner 已接受：算完成，只留标记
+        Assert.Equal((EntryState.Done, "default_is_source", "jellyfin"), (e.State, e.ErrorCode, e.LinkMode));
         Assert.DoesNotContain("改名成", e.ErrorMessage); // Owner 定了不改原片文件名，提示里不能再建议改名
 
-        // 以后 Jellyfin 的主版本变成了成品（比如扫库重建分组），复查时自动完成
+        // 以后 Jellyfin 的主版本变成了成品（比如扫库重建分组），对账时清掉标记
         JobStateMachine.ApplyLink(e, LinkDecision.AlreadyGrouped, Now);
         Assert.Equal(EntryState.Done, e.State);
         Assert.Null(e.ErrorCode);

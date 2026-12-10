@@ -16,15 +16,10 @@ public enum LinkDecision
     /// <summary>原片或成品已经属于别的版本组，不自动动，标给 Owner。</summary>
     Conflict,
     /// <summary>
-    /// Jellyfin 已按文件名归组，主版本是原片、且原片文件名和文件夹名完全相同（默认会播原片）：
-    /// Owner 2026-12-10 批准的例外，只标记 default_is_source。
+    /// Jellyfin 已按文件名归组，默认播的不是成品（原片和文件夹同名而当主版本，或按文件名排序原片排在成品前面）：
+    /// Owner 2026-12-10 决定接受（同名、不同名两类都接受），只标记 default_is_source 并在插件页列出，算完成。
     /// </summary>
     GroupedSourceDefault,
-    /// <summary>
-    /// Jellyfin 已按文件名归组，但默认播的不是成品、又不属于上面那个例外（比如原片名带更高分辨率、或同分辨率时文件名排在成品前面）：
-    /// 不在批准范围内，标 default_not_output 等 Owner 定。
-    /// </summary>
-    GroupedDefaultNotOutput,
 }
 
 /// <summary>台账状态机（纯函数，单测覆盖）。服务端的重试（换手机）由调度服务做；这里只管插件层面的重新提交。</summary>
@@ -34,15 +29,10 @@ public static class JobStateMachine
     public static readonly TimeSpan SubmitRetryBackoff = TimeSpan.FromMinutes(10);
     public const int MaxVerifyFailures = 30;
 
-    /// <summary>原片和文件夹同名、默认播原片时给人看的说明（Owner 2026-12-10 批准的例外）。</summary>
+    /// <summary>按文件名归组、默认播的不是成品时给人看的说明（Owner 2026-12-10 决定接受）。</summary>
     public const string SourceDefaultHint =
-        "Jellyfin 按文件名归组，原片文件名和文件夹名相同，原片当主版本，默认会播原片。"
-        + "插件改不了这个顺序；按 Owner 决定接受默认播原片、不改原片文件名：看的时候在版本里手动选成品";
-
-    /// <summary>按文件名归组、默认不是成品、又不属于同名例外时的说明。</summary>
-    public const string DefaultNotOutputHint =
-        "Jellyfin 按文件名归组，默认播的不是成品（原片名里的分辨率比成品高，或同分辨率时文件名排在成品前面，或组里还有别的文件排第一）。"
-        + "这种情况不在 Owner 批准的「原片与文件夹同名」例外里，插件也改不了 Jellyfin 的排序：等 Owner 定处理方式";
+        "Jellyfin 按文件名归组，默认播的不是成品（原片文件名和文件夹名相同而当主版本，或按文件名排序原片排在成品前面）。"
+        + "插件改不了这个顺序；按 Owner 决定接受默认播原片，不改原片文件名、不改成品命名：看的时候在版本里手动选成品";
 
     public static void ApplyRemote(LedgerEntry e, RemoteJob remote, DateTime now, int maxAttempts)
     {
@@ -214,17 +204,12 @@ public static class JobStateMachine
                 e.ErrorCode = e.ErrorMessage = null;
                 break;
             case LinkDecision.GroupedSourceDefault:
-                // 只标记并在插件页列出（Owner 已接受这类片子默认播原片）；留在 AwaitingLink 每轮只读复查，
-                // 万一以后 Jellyfin 的主版本变成了成品就自动完成
-                e.State = EntryState.AwaitingLink;
+                // Owner 已接受：算完成（Jellyfin 已归组），只留标记 default_is_source 并在插件页列出；
+                // 对账时主版本变成成品就清掉标记（见 AlreadyGrouped）
+                e.State = EntryState.Done;
+                e.LinkMode ??= "jellyfin";
                 e.ErrorCode = "default_is_source";
                 e.ErrorMessage = SourceDefaultHint;
-                break;
-            case LinkDecision.GroupedDefaultNotOutput:
-                // 不算完成，也不按例外接受：留在 AwaitingLink 每轮只读复查，列进插件页等 Owner 定
-                e.State = EntryState.AwaitingLink;
-                e.ErrorCode = "default_not_output";
-                e.ErrorMessage = DefaultNotOutputHint;
                 break;
             case LinkDecision.SourceMissing:
                 e.State = EntryState.Failed;
