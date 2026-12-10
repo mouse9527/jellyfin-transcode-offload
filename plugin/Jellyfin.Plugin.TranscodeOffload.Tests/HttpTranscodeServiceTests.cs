@@ -76,6 +76,19 @@ public class HttpTranscodeServiceTests
     }
 
     [Fact]
+    public async Task DrainingRejectionIsRecognised()
+    {
+        var h = new Handler((_, _) => Json(HttpStatusCode.ServiceUnavailable, "{\"error\":{\"code\":\"draining\",\"message\":\"暂停接单\",\"retryable\":true}}"));
+        var ex = await Assert.ThrowsAsync<TranscodeServiceException>(() => Service(h).SubmitAsync(Request(), CancellationToken.None));
+        Assert.Equal(("draining", true, (int?)503), (ex.Code, ex.Retryable, ex.Status));
+        Assert.True(ex.IsDraining);
+
+        h = new Handler((_, _) => Json(HttpStatusCode.ServiceUnavailable, "{\"error\":{\"code\":\"busy\",\"message\":\"忙\",\"retryable\":true}}"));
+        ex = await Assert.ThrowsAsync<TranscodeServiceException>(() => Service(h).SubmitAsync(Request(), CancellationToken.None));
+        Assert.False(ex.IsDraining);
+    }
+
+    [Fact]
     public async Task NonJsonErrorsFallBackToStatus()
     {
         var h = new Handler((_, _) => new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StringContent("<html>bad gateway</html>") });

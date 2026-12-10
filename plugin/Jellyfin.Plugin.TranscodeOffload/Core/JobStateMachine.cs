@@ -27,6 +27,12 @@ public static class JobStateMachine
 {
     public static readonly TimeSpan RetryBackoff = TimeSpan.FromHours(1);
     public static readonly TimeSpan SubmitRetryBackoff = TimeSpan.FromMinutes(10);
+
+    /// <summary>转码服务暂停接单（drain）时 POST /v1/jobs 回的错误码（503，retryable）。</summary>
+    public const string DrainingCode = "draining";
+
+    /// <summary>LedgerEntry.WaitReason：转码服务暂停接单，到点用同一个 id 重交。</summary>
+    public const string ServiceDrainingReason = "service_draining";
     public const int MaxVerifyFailures = 30;
 
     /// <summary>按文件名归组、默认播的不是成品时给人看的说明（Owner 2026-12-10 决定接受）。</summary>
@@ -47,6 +53,7 @@ public static class JobStateMachine
         e.UploadPercent = remote.Progress?.UploadPercent;
         e.UpdatedUtc = now;
         e.ResubmitSameId = false;
+        e.WaitReason = null;
         switch (remote.State)
         {
             case "queued":
@@ -113,9 +120,17 @@ public static class JobStateMachine
     public static void ApplyMissing(LedgerEntry e, DateTime now, int maxAttempts)
         => ApplyFailure(e, "remote_missing", "转码服务里没有这个任务了", true, now, maxAttempts);
 
-    /// <summary>提交本身失败。连不上 / 503 用同一个 id 稍后再交，不算次数；400/409/422 直接失败。</summary>
+    /// <summary>提交本身失败。连不上 / 503 用同一个 id 稍后再交，不算次数；400/409/422 直接失败。
+    /// 503 draining（转码服务暂停接单）不算失败，见 <see cref="ApplyServiceDraining"/>。</summary>
     public static void ApplySubmitError(LedgerEntry e, string code, string message, bool retryable, DateTime now)
     {
+        if (retryable && string.Equals(code, DrainingCode, StringComparison.Ordinal))
+        {
+            ApplyServiceDraining(e, now);
+            return;
+        }
+
+        e.WaitReason = null;
         e.ErrorCode = code;
         e.ErrorMessage = message;
         e.UpdatedUtc = now;
@@ -132,6 +147,19 @@ public static class JobStateMachine
         }
     }
 
+    /// <summary>
+    /// 这次提交没交上，因为转码服务暂停接单（drain，例如片库整理期间）：不算失败——不写错误码、不加次数，
+    /// 到点用同一个 id 重交（这个 id 服务端没有收下）。之前留下的错误信息不动。
+    /// </summary>
+    public static void ApplyServiceDraining(LedgerEntry e, DateTime now)
+    {
+        e.State = EntryState.RetryWait;
+        e.ResubmitSameId = true;
+        e.WaitReason = ServiceDrainingReason;
+        e.NextActionUtc = now + SubmitRetryBackoff;
+        e.UpdatedUtc = now;
+    }
+
     public static bool RetryDue(LedgerEntry e, DateTime now)
         => e.State == EntryState.RetryWait && (e.NextActionUtc ?? now) <= now;
 
@@ -145,6 +173,7 @@ public static class JobStateMachine
         }
 
         e.ResubmitSameId = false;
+        e.WaitReason = null;
         e.CancelRequested = false;
         e.State = EntryState.Submitted;
         e.RemoteState = null;

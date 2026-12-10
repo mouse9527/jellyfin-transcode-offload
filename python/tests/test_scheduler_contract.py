@@ -13,6 +13,7 @@ class SchedulerContract(contract_suite.ContractSuite, unittest.TestCase):
         self.env = scheduler_fixture.Env()
         self.base_url = self.env.base_url
         self.token = scheduler_fixture.CALLER_TOKEN
+        self.admin_token = scheduler_fixture.ADMIN_TOKEN
 
     def tearDown(self):
         self.env.cleanup()

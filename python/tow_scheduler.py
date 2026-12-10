@@ -11,7 +11,9 @@
     接收成品上传并写进原片目录（tow_files 存储协议）；调用方路径 -> 本服务挂载路径用 local_path_map（空 = 同一路径）。
     派发结束（成功、失败、取消、换机）就收回授权；成功时核对存储端确实收到了成品；
 - worker 的设备状态（温度、电量、充电、温控档位）和 ffmpeg 版本在 capabilities.workers[] 里转出；
-- 状态持久化在本地 SQLite（集群里是 local PV，不放 NAS）。
+- 状态持久化在本地 SQLite（集群里是 local PV，不放 NAS）；
+- drain（暂停接单）：管理接口 POST / DELETE /v1/admin/drain 运行中切换，不用重启；打开后新提交回 503 draining（可重试），
+  不再派单，已派出的照常跑完；状态存库，重启后保持；GET /v1/admin/drain 报是否已空闲（给片库整理脚本用，见 SCHEDULER.md）。
 
 用法：python tow_scheduler.py --config /etc/tow/scheduler.json
 """
@@ -38,6 +40,10 @@ DEFAULT_CONFIG = {
     "port": 8080,
     "token_env": "TOW_CALLER_TOKEN",
     "token_file": None,
+    # 管理令牌（drain 开关）：和调用方令牌分开，Jellyfin 插件拿不到；没配就不开管理接口
+    "admin_token_env": "TOW_ADMIN_TOKEN",
+    "admin_token_file": None,
+    "drain_retry_after_s": 600,
     "db": "/state/scheduler.sqlite3",
     "workers": [],
     "path_map": [],
@@ -210,6 +216,10 @@ CREATE TABLE IF NOT EXISTS orphans (
     worker_job_id TEXT NOT NULL,
     PRIMARY KEY (worker, worker_job_id)
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -293,6 +303,13 @@ class Scheduler:
         self.caps = {r["name"]: json.loads(r["caps"]) for r in self.store.q("SELECT name, caps FROM workers") if r["caps"]}
         self.stop_event = threading.Event()
         self.kick = threading.Event()
+        self.files_srv = None
+        # 正在派的任务（已经决定派、worker 的提交还没返回）；和 drain 开关一样只在库锁里读写
+        self.inflight = set()
+        rows = self.store.q("SELECT value FROM settings WHERE key='drain'")
+        self.drain = json.loads(rows[0]["value"]) if rows else None
+        if self.drain:
+            tow_api.log("drain 仍然打开（%s 起，原因：%s）：不接新任务、不派单" % (self.drain["since"], self.drain.get("reason")))
 
     # ---------------------------------------------------------- 路径
 
@@ -377,6 +394,9 @@ class Scheduler:
             })
         counts = {r["state"]: r["n"] for r in self.store.q("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state")}
         reasons = []
+        draining = self.drain is not None
+        if draining:
+            reasons.append("draining")
         if self.cfg.get("paused"):
             reasons.append("paused")
         if not in_windows(self.cfg["dispatch_windows"], time.localtime()):
@@ -389,7 +409,7 @@ class Scheduler:
             "implementation": "tow-scheduler",
             "instance": self.cfg["instance"],
             "healthy": healthy,
-            "accepting": bool(self.workers),          # 调度服务总是排队接收；没有 worker 才不接
+            "accepting": bool(self.workers) and not draining,   # 调度服务总是排队接收；没有 worker 或 drain 时不接
             "health_reasons": reasons,
             "max_concurrency": sum(1 for w in self.workers.values() if w.enabled),
             "running": counts.get("running", 0) + counts.get("verifying", 0),
@@ -403,11 +423,20 @@ class Scheduler:
         }
 
     def submit(self, request):
+        # 查重、查 drain、入库在同一把库锁里：drain 打开（set_drain 返回）之后不会再有新任务入库
+        with self.store.lock:
+            return self._submit_locked(request)
+
+    def _submit_locked(self, request):
         rows = self.store.q("SELECT * FROM jobs WHERE id=?", (request["id"],))
         if rows:
+            # 同一份请求重交只是取回已有任务，drain 时也照常回 200
             if tow_api.same_request(json.loads(rows[0]["request"]), request):
                 return 200, row_to_job(rows[0])
             raise tow_api.ApiError(409, "id_conflict", "id 已被另一份请求占用")
+        if self.drain is not None:
+            raise tow_api.ApiError(503, "draining", "调度服务暂停接单（drain），稍后用同一个 id 重交", True,
+                                   {"Retry-After": str(int(self.cfg["drain_retry_after_s"]))})
         if not self.workers:
             raise tow_api.ApiError(503, "unhealthy", "没有配置 worker", True)
         if "path" not in request["source"] or request["output"].get("upload"):
@@ -423,7 +452,7 @@ class Scheduler:
             self.store.x("INSERT INTO jobs (id, request, state, created_at, updated_at, progress) VALUES (?,?,?,?,?,?)",
                          (request["id"], json.dumps(request, ensure_ascii=False), "queued", now, now, _j(tow_api.empty_progress())))
         except sqlite3.IntegrityError:
-            return self.submit(request)
+            return self._submit_locked(request)
         self.kick.set()
         return 202, self.get_job(request["id"])
 
@@ -451,6 +480,51 @@ class Scheduler:
                      (now, now, _j({"code": "cancelled", "message": "调用方取消", "retryable": False}), job_id))
         self.kick.set()
         return self.get_job(job_id)
+
+    # ---------------------------------------------------------- drain（管理接口）
+
+    def set_drain(self, on, reason=None):
+        """打开 / 关闭 drain，先写库再改内存，都在库锁里（和提交、派发互斥）。重复打开不改起始时间和原因。"""
+        with self.store.lock:
+            if on and self.drain is None:
+                state = {"since": tow_api.utc_now(), "reason": reason}
+                self.store.x("INSERT OR REPLACE INTO settings (key, value) VALUES ('drain', ?)", (json.dumps(state, ensure_ascii=False),))
+                self.drain = state
+                tow_api.log("drain 打开：不接新任务、不派单（原因：%s）" % reason)
+            elif not on and self.drain is not None:
+                self.store.x("DELETE FROM settings WHERE key='drain'")
+                self.drain = None
+                tow_api.log("drain 关闭：恢复接单和派单")
+            status = self.drain_status()
+        self.kick.set()
+        return status
+
+    def drain_status(self):
+        """idle = 没有已派出没结束的任务（running / verifying）、没有正在派的、没有正在写存储的上传、
+        没有「待取消」的直挂存储（path）worker 旧任务。http 方式 worker 的待取消旧任务不算：它的授权已经失效，碰不到存储。"""
+        with self.store.lock:
+            active = self.store.q("SELECT id, state, assigned_to FROM jobs WHERE state IN ('running','verifying') ORDER BY id")
+            queued = self.store.q("SELECT COUNT(*) AS n FROM jobs WHERE state='queued'")[0]["n"]
+            orphans = self.store.q("SELECT worker, worker_job_id FROM orphans ORDER BY worker, worker_job_id")
+            dispatching = len(self.inflight)
+            drain = self.drain
+        uploads = self.files_srv.active_uploads() if self.files_srv is not None else 0
+        blocking = [o for o in orphans if o["worker"] in self.workers and self.workers[o["worker"]].storage != "http"]
+        idle = not active and dispatching == 0 and uploads == 0 and not blocking
+        return {
+            "draining": drain is not None,
+            "since": drain["since"] if drain else None,
+            "reason": drain.get("reason") if drain else None,
+            "idle": idle,
+            "drained": drain is not None and idle,
+            "running": len(active),
+            "dispatching": dispatching,
+            "uploads_in_progress": uploads,
+            "queued": int(queued),
+            "orphans": len(orphans),
+            "blocking_orphans": len(blocking),
+            "active_jobs": [{"id": r["id"], "state": r["state"], "assigned_to": r["assigned_to"]} for r in active],
+        }
 
     # ---------------------------------------------------------- 调度循环
 
@@ -616,7 +690,7 @@ class Scheduler:
             self.store.x("DELETE FROM orphans WHERE worker=? AND worker_job_id=?", (r["worker"], r["worker_job_id"]))
 
     def dispatch(self, now):
-        if self.cfg.get("paused") or not in_windows(self.cfg["dispatch_windows"], time.localtime(now)):
+        if self.drain is not None or self.cfg.get("paused") or not in_windows(self.cfg["dispatch_windows"], time.localtime(now)):
             return
         busy = {r["assigned_to"] for r in self.store.q("SELECT assigned_to FROM jobs WHERE state IN ('running','verifying')")}
         busy |= {r["worker"] for r in self.store.q("SELECT worker FROM orphans")}   # 有没取消掉的旧任务，先别派
@@ -637,6 +711,8 @@ class Scheduler:
                     self._fail_queued(r, "unsupported_target", "没有 worker 能做这个目标规格")
                 continue
             outcome = self._send(r, req, name, now)
+            if outcome == "drained":
+                return
             if outcome in ("sent", "busy", "down"):
                 idle.remove(name)
 
@@ -668,6 +744,19 @@ class Scheduler:
         return token
 
     def _send(self, r, req, name, now):
+        # 派之前在库锁里再看一次 drain，同时登记「正在派」：drain 打开之后不会再开始新的派发，
+        # 打开前已经开始的那一次算在 dispatching 里（不算空闲），派完变成 running 或回到排队
+        with self.store.lock:
+            if self.drain is not None:
+                return "drained"
+            self.inflight.add(r["id"])
+        try:
+            return self._send_unlocked(r, req, name, now)
+        finally:
+            with self.store.lock:
+                self.inflight.discard(r["id"])
+
+    def _send_unlocked(self, r, req, name, now):
         w = self.workers[name]
         wreq = copy.deepcopy(req)
         n = int(r["dispatches"]) + 1
@@ -741,7 +830,7 @@ def _dedupe(items):
     return out
 
 
-def start(cfg, tokens=None):
+def start(cfg, tokens=None, admin_tokens=None):
     sched = Scheduler(cfg)
     files = cfg["files"]
     if files.get("enabled"):
@@ -752,7 +841,12 @@ def start(cfg, tokens=None):
     threading.Thread(target=sched.run_forever, name="tow-dispatch", daemon=True).start()
     if tokens is None:
         tokens = [tow_api.read_token(cfg.get("token_file"), cfg.get("token_env"))]
-    srv = tow_api.start_server(sched, cfg["listen"], int(cfg["port"]), tokens)
+    if admin_tokens is None:
+        admin = tow_api.read_optional_token(cfg.get("admin_token_file"), cfg.get("admin_token_env"))
+        admin_tokens = [admin] if admin else []
+    if not admin_tokens:
+        tow_api.log("没有配置管理令牌（%s）：管理接口（drain）不开" % cfg.get("admin_token_env"))
+    srv = tow_api.start_server(sched, cfg["listen"], int(cfg["port"]), tokens, admin_tokens=admin_tokens)
     return sched, srv
 
 

@@ -3,7 +3,7 @@
   "info": {
     "title": "Transcode offload service",
     "version": "1.0.0",
-    "description": "与实现无关的离线转码接口。调用方只写声明式的目标规格（不传 ffmpeg 参数），各实现自己翻译成命令。路径一律是被调用方命名空间里的绝对 POSIX 路径；调度服务负责在调用方路径和 worker 路径之间映射。不能直接访问存储的后端（手机）用 URI：原片走 HTTP 源（支持 Range），成品本地写好后按存储协议上传（见 api/README.md）。所有接口都要 Bearer 令牌。"
+    "description": "与实现无关的离线转码接口。调用方只写声明式的目标规格（不传 ffmpeg 参数），各实现自己翻译成命令。路径一律是被调用方命名空间里的绝对 POSIX 路径；调度服务负责在调用方路径和 worker 路径之间映射。不能直接访问存储的后端（手机）用 URI：原片走 HTTP 源（支持 Range），成品本地写好后按存储协议上传（见 api/README.md）。所有接口都要 Bearer 令牌。管理接口（/v1/admin/*，目前只有调度服务实现，例如 drain 暂停接单）用单独的管理令牌：调用方令牌访问管理接口回 403，管理令牌访问其它接口也回 403；没配管理令牌的实现对管理接口回 404。"
   },
   "servers": [
     {"url": "http://transcode-offload.media.svc:8080", "description": "k8s 调度服务（聚合实现）"},
@@ -36,7 +36,8 @@
           "401": {"$ref": "#/components/responses/Unauthorized"},
           "409": {"description": "id 已被另一份不同的请求占用（code=id_conflict）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "422": {"description": "目标规格超出这个后端的能力（code=unsupported_target）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-          "503": {"description": "暂时不能接任务（code=busy / unhealthy，retryable=true）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "503": {"description": "暂时不能接任务（code=busy / unhealthy / draining，retryable=true）。draining = 调度服务暂停接单（管理员打开了 drain），可能带 Retry-After（秒）；调用方按「稍后用同一个 id 重交」处理，不算失败。同一个 id、同样的请求重交（取回已有任务）不受 drain 影响，照常回 200", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -62,6 +63,44 @@
           "404": {"$ref": "#/components/responses/NotFound"}
         }
       }
+    },
+    "/v1/admin/drain": {
+      "description": "暂停接单（drain）。打开后：新的 POST /v1/jobs 回 503 draining（retryable）；排队中的任务不再派出；已派出的任务照常跑完。状态持久化，服务重启后保持。只接受管理令牌。",
+      "get": {
+        "operationId": "getDrain",
+        "summary": "drain 状态，以及是否已经空闲（没有已派出未结束、正在派、正在写存储的任务）",
+        "responses": {
+          "200": {"description": "drain 状态", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DrainStatus"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "post": {
+        "operationId": "startDrain",
+        "summary": "打开 drain（幂等：已经打开时不改起始时间和原因）",
+        "requestBody": {
+          "required": false,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DrainRequest"}}}
+        },
+        "responses": {
+          "200": {"description": "打开后的状态（返回之后不会再有新任务入库或开始派发）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DrainStatus"}}}},
+          "400": {"description": "请求体不合法", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "delete": {
+        "operationId": "stopDrain",
+        "summary": "关闭 drain，恢复接单和派单（幂等）",
+        "responses": {
+          "200": {"description": "关闭后的状态", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DrainStatus"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
     }
   },
   "components": {
@@ -70,7 +109,8 @@
     },
     "responses": {
       "Unauthorized": {"description": "没有令牌或令牌不对（code=unauthorized）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
-      "NotFound": {"description": "没有这个任务（code=not_found）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+      "NotFound": {"description": "没有这个任务 / 接口（code=not_found；没配管理令牌时管理接口也是 404）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+      "Forbidden": {"description": "令牌有效但身份不对（code=forbidden）：调用方令牌访问管理接口，或管理令牌访问管理接口以外的接口", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
     },
     "schemas": {
       "JobId": {
@@ -133,7 +173,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "机器可读。常见值：unauthorized, bad_request, not_found, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, source_changed, source_unreachable, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, verify_failed, upload_failed, thermal, preempted, worker_lost, worker_restarted, cancelled, internal"
+            "description": "机器可读。常见值：unauthorized, forbidden, draining, bad_request, not_found, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, source_changed, source_unreachable, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, verify_failed, upload_failed, thermal, preempted, worker_lost, worker_restarted, cancelled, internal"
           },
           "message": {"type": "string"},
           "retryable": {"type": "boolean"}
@@ -408,6 +448,44 @@
             }
           },
           "probe": {"$ref": "#/components/schemas/ProbeSummary"}
+        }
+      },
+      "DrainRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "reason": {"type": ["string", "null"], "maxLength": 200, "description": "为什么暂停（写进日志和状态，例如 M-724 批 D）"}
+        }
+      },
+      "DrainStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["draining", "since", "reason", "idle", "drained", "running", "dispatching", "uploads_in_progress", "queued", "orphans", "blocking_orphans", "active_jobs"],
+        "properties": {
+          "draining": {"type": "boolean", "description": "drain 是否打开"},
+          "since": {"oneOf": [{"type": "null"}, {"$ref": "#/components/schemas/Timestamp"}], "description": "这次 drain 打开的时间（UTC）"},
+          "reason": {"type": ["string", "null"]},
+          "idle": {"type": "boolean", "description": "running = 0、dispatching = 0、uploads_in_progress = 0、blocking_orphans = 0（不管 drain 开没开）"},
+          "drained": {"type": "boolean", "description": "draining 且 idle：此刻没有任务在跑，在关闭 drain 之前也不会有新任务开始"},
+          "running": {"type": "integer", "minimum": 0, "description": "已派出、没结束的任务（running + verifying）"},
+          "dispatching": {"type": "integer", "minimum": 0, "description": "正在派（已决定派、worker 还没回应）的任务"},
+          "uploads_in_progress": {"type": "integer", "minimum": 0, "description": "正在往存储写的成品上传（http 存储方式）"},
+          "queued": {"type": "integer", "minimum": 0, "description": "排队中的任务（drain 时不派，不影响 idle）"},
+          "orphans": {"type": "integer", "minimum": 0, "description": "待取消的 worker 旧任务"},
+          "blocking_orphans": {"type": "integer", "minimum": 0, "description": "其中直挂存储（path 方式）worker 上的，可能还在写存储，算不空闲；http 方式的授权已失效、碰不到存储，不算"},
+          "active_jobs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "state", "assigned_to"],
+              "properties": {
+                "id": {"$ref": "#/components/schemas/JobId"},
+                "state": {"type": "string", "enum": ["running", "verifying"]},
+                "assigned_to": {"type": ["string", "null"]}
+              }
+            }
+          }
         }
       },
       "Job": {

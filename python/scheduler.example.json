@@ -3,6 +3,7 @@
   "listen": "0.0.0.0",
   "port": 8080,
   "token_env": "TOW_CALLER_TOKEN",
+  "admin_token_env": "TOW_ADMIN_TOKEN",
   "db": "/state/scheduler.sqlite3",
   "workers": [
     {

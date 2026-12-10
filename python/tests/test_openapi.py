@@ -9,6 +9,7 @@ import tow_api
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 EXAMPLES = os.path.join(ROOT, "api", "examples")
+HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 
 
 def _refs(node):
@@ -31,8 +32,9 @@ class OpenApiDocument(unittest.TestCase):
     def test_version_and_paths(self):
         doc = self.schema.doc
         self.assertEqual(doc["openapi"], "3.1.0")
-        self.assertEqual(sorted(doc["paths"]), ["/v1/capabilities", "/v1/jobs", "/v1/jobs/{id}"])
+        self.assertEqual(sorted(doc["paths"]), ["/v1/admin/drain", "/v1/capabilities", "/v1/jobs", "/v1/jobs/{id}"])
         self.assertEqual(sorted(doc["paths"]["/v1/jobs/{id}"]), ["delete", "get", "parameters"])
+        self.assertEqual(sorted(k for k in doc["paths"]["/v1/admin/drain"] if k in HTTP_METHODS), ["delete", "get", "post"])
         self.assertEqual(doc["security"], [{"bearer": []}])
 
     def test_all_refs_resolve(self):
@@ -44,9 +46,37 @@ class OpenApiDocument(unittest.TestCase):
     def test_every_operation_declares_401(self):
         for path, ops in self.schema.doc["paths"].items():
             for method, op in ops.items():
-                if method == "parameters":
+                if method not in HTTP_METHODS:
                     continue
                 self.assertIn("401", op["responses"], "%s %s" % (method, path))
+
+    def test_admin_operations_declare_403_and_404(self):
+        for method, op in self.schema.doc["paths"]["/v1/admin/drain"].items():
+            if method in HTTP_METHODS:
+                self.assertIn("403", op["responses"], method)
+                self.assertIn("404", op["responses"], method)
+
+    def test_draining_is_documented_and_retryable(self):
+        submit = self.schema.doc["paths"]["/v1/jobs"]["post"]["responses"]
+        self.assertIn("draining", submit["503"]["description"])
+        self.assertIn("403", submit)
+        code_doc = self.schema.doc["components"]["schemas"]["ErrorBody"]["properties"]["code"]["description"]
+        for code in ("draining", "forbidden"):
+            self.assertIn(code, code_doc)
+        ok = {"error": {"code": "draining", "message": "暂停接单", "retryable": True}}
+        self.assertEqual(self.schema.validate(ok, "Error"), [])
+
+    def test_drain_schemas(self):
+        status = {"draining": True, "since": "2026-12-10T08:00:00Z", "reason": "M-724", "idle": False, "drained": False,
+                  "running": 1, "dispatching": 0, "uploads_in_progress": 0, "queued": 3, "orphans": 0, "blocking_orphans": 0,
+                  "active_jobs": [{"id": "jf-1", "state": "running", "assigned_to": "mouse-mi-14"}]}
+        self.assertEqual(self.schema.validate(status, "DrainStatus"), [])
+        bad = dict(status, since="yesterday")
+        self.assertTrue(self.schema.validate(bad, "DrainStatus"))
+        self.assertEqual(self.schema.validate({}, "DrainRequest"), [])
+        self.assertEqual(self.schema.validate({"reason": "M-724 批 D"}, "DrainRequest"), [])
+        self.assertTrue(self.schema.validate({"reason": "x", "paused": True}, "DrainRequest"))
+        self.assertTrue(self.schema.validate({"reason": "x" * 201}, "DrainRequest"))
 
     def test_examples_validate(self):
         mapping = {

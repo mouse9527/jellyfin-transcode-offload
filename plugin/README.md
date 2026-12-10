@@ -20,6 +20,8 @@
   Submitted ──GET──▶ 服务端成功 ──▶ Verifying（Jellyfin ffprobe 校验 codec/profile/level/分辨率/HDR10/音轨/时长）
       │                                   └─ 通过 ──▶ AwaitingLink ──▶ 成品进库后挂版本 ──▶ Done
       └─ 失败：可重试且没到次数 ──▶ RetryWait（1 小时后用新 id 再交）；否则 Failed
+  提交被拒 503 draining（转码服务暂停接单，例如片库整理）──▶ RetryWait（10 分钟后用同一个 id 再交）：
+      不算失败（不记错误码、不加次数、不打警告），队列页显示「转码服务暂停接单」；同一轮扫描 / 跟踪里不再发提交请求
 对账（每天 04:00）：Done 的条目版本链接丢了就重新挂
 ```
 

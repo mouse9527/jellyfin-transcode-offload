@@ -54,6 +54,8 @@ public sealed class LedgerEntry
     public DateTime CreatedUtc { get; set; }
     public DateTime UpdatedUtc { get; set; }
     public DateTime? NextActionUtc { get; set; }
+    /// <summary>RetryWait 的原因里不算失败的那种，例如 service_draining（转码服务暂停接单）；不记错误码。</summary>
+    public string? WaitReason { get; set; }
     public DateTime? VerifiedUtc { get; set; }
     public int VerifyFailures { get; set; }
     /// <summary>output_primary / source_primary / jellyfin（Jellyfin 按文件名自己归了组，默认版本由它决定）。</summary>
