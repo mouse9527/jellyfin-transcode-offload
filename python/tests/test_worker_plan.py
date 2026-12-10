@@ -252,38 +252,61 @@ class Throttle(unittest.TestCase):
     def test_tiers_by_battery(self):
         self.assertEqual(self.d("none", b=35, c=60, st=0), "none")
         self.assertEqual(self.d("none", b=40.5, c=60, st=0), "reduced")
-        self.assertEqual(self.d("none", b=43.0, c=60, st=0), "paused")
+        self.assertEqual(self.d("none", b=43.0, c=60, st=0), "hot")
 
     def test_cpu_and_status_also_count(self):
         self.assertEqual(self.d("none", b=35, c=78), "reduced")
-        self.assertEqual(self.d("none", b=35, c=86), "paused")
+        self.assertEqual(self.d("none", b=35, c=86), "hot")
         self.assertEqual(self.d("none", b=35, st=1), "reduced")
-        self.assertEqual(self.d("none", b=35, st=2), "paused")
+        self.assertEqual(self.d("none", b=35, st=2), "hot")
 
     def test_hard_limits_stop(self):
         self.assertEqual(self.d("none", b=35, c=95), "stop")
-        self.assertEqual(self.d("paused", b=35, st=4), "stop")
-
-    def test_resume_needs_cooling_below_resume_and_steps_through_reduced(self):
-        self.assertEqual(self.d("paused", b=41), "paused", "41°C 还没降到 38.5")
-        self.assertEqual(self.d("paused", b=39.5), "paused")
-        self.assertEqual(self.d("paused", b=38), "reduced", "降温后先降速")
-        self.assertEqual(self.d("reduced", b=38), "none")
+        self.assertEqual(self.d("reduced", b=35, st=4), "stop")
 
     def test_reduced_has_hysteresis(self):
-        self.assertEqual(self.d("reduced", b=39.5), "reduced")
+        self.assertEqual(self.d("reduced", b=39.5), "reduced", "39.5°C 还没降到 38.5")
+        self.assertEqual(self.d("reduced", b=38), "none")
         self.assertEqual(self.d("none", b=39.5), "none")
+        self.assertEqual(self.d("hot", b=41), "reduced", "过热解除后按降速档报")
 
     def test_missing_readings_are_ignored(self):
         self.assertEqual(self.d("none"), "none")
-        self.assertEqual(self.d("paused"), "reduced")
+        self.assertEqual(self.d("reduced"), "none")
 
-    def test_duty_cycle(self):
-        self.assertTrue(tow_worker.duty_should_run("none", 123, 0.5, 10))
-        self.assertFalse(tow_worker.duty_should_run("paused", 0, 0.5, 10))
-        self.assertTrue(tow_worker.duty_should_run("reduced", 2, 0.5, 10))
-        self.assertFalse(tow_worker.duty_should_run("reduced", 7, 0.5, 10))
-        self.assertTrue(tow_worker.duty_should_run("reduced", 12, 0.5, 10))
+    def test_no_pause_level_any_more(self):
+        # 温控不再暂停 ffmpeg（M-736：MediaCodec 被 SIGSTOP / SIGCONT 后卡死），也就没有 paused 档和占空比
+        self.assertNotIn("paused", tow_worker.THROTTLE_LEVELS)
+        self.assertFalse(hasattr(tow_worker, "duty_should_run"))
+        for k in ("reduce_duty", "duty_period_s", "max_pause_s"):
+            self.assertNotIn(k, TH)
+
+
+class RetryThreads(unittest.TestCase):
+    """同一部片因过热被停过：再跑时解码线程按次数减半，不低于 min_threads。"""
+    TH = {"retry_threads_halving": True, "min_threads": 1}
+
+    def test_not_stopped_before_keeps_config(self):
+        self.assertIsNone(tow_worker.retry_threads({"threads": 4}, self.TH, 0))
+
+    def test_halves_per_thermal_stop(self):
+        self.assertEqual(tow_worker.retry_threads({"threads": 4}, self.TH, 1), 2)
+        self.assertEqual(tow_worker.retry_threads({"threads": 4}, self.TH, 2), 1)
+        self.assertEqual(tow_worker.retry_threads({"threads": 4}, self.TH, 5), 1)
+        self.assertEqual(tow_worker.retry_threads({"threads": 4}, dict(self.TH, min_threads=2), 3), 2)
+
+    def test_auto_threads_use_cpu_count(self):
+        self.assertEqual(tow_worker.retry_threads({"threads": 0}, self.TH, 1, cpu_count=8), 4)
+
+    def test_can_be_turned_off(self):
+        self.assertIsNone(tow_worker.retry_threads({"threads": 4}, dict(self.TH, retry_threads_halving=False), 3))
+
+    def test_source_key_ignores_dispatch_id(self):
+        a = {"id": "x.d1", "source": {"path": "/m/a.mkv"}, "output": {"basename": "a - 2160p"}}
+        b = {"id": "x.d2", "source": {"path": "/m/a.mkv"}, "output": {"basename": "a - 2160p"}}
+        c = {"id": "y.d1", "source": {"path": "/m/b.mkv"}, "output": {"basename": "a - 2160p"}}
+        self.assertEqual(tow_worker.source_key(a), tow_worker.source_key(b))
+        self.assertNotEqual(tow_worker.source_key(a), tow_worker.source_key(c))
 
 
 class Sensors(unittest.TestCase):

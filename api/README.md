@@ -18,7 +18,7 @@
   - `source.uri`（`http(s)://`，必须支持 Range）+ `output.upload.url`：后端不能挂存储（小米 14 内核没有 NFS/SMB 客户端，M-728）。调度服务为每次派发生成一次性授权，原片从 HTTP 源读，成品在后端本地写好、校验后按下面的「存储协议」上传，由调度服务写进原片目录。原片文件名放在 `source.name`，原片旁的外挂字幕由调度服务列在 `source.external_subtitles`。
   - `path` / `uri` 二选一，`directory` / `upload` 二选一，否则 400。`nfs://` 等用户态方式 v1 不做（Termux 的 ffmpeg 不支持，M-728）。
 - **成品**：写到 `<目录>/<basename>.mp4.part`（upload 方式下是后端本地目录），校验通过后改名为 `<basename>.mp4`（upload 方式下上传并由存储端放好）；外挂字幕写成 `<basename>.<语言>.<srt|ass|…>`。已存在的同名文件一律不覆盖。`DELETE` 取消并删掉 `.part`，不删已完成的成品。
-- **设备状态和温控**：手机 worker 在 `capabilities.device` 报电池温度、电量、是否在充电、CPU 温度、Thermal Status 和温控档位（`none` / `reduced` / `paused`）；调度服务在 `workers[].device` 原样转出。任务被温控暂停时状态仍是 `running`，`progress.throttle = paused`，`progress.paused_s` 累计暂停秒数。`capabilities.ffmpeg_version` 只用于展示，能力按编码器是否可用判断。
+- **设备状态和温控**：手机 worker 在 `capabilities.device` 报电池温度、电量、是否在充电、CPU 温度、Thermal Status 和温控档位（`none` / `reduced`）；调度服务在 `workers[].device` 原样转出。worker 不再暂停 ffmpeg（M-736：`hevc_mediacodec` 被 SIGSTOP 后会卡死），过热就停止任务（`thermal`，可重试）；`paused` 档和 `progress.paused_s` 保留在 schema 里只为兼容，当前实现不再报。ffmpeg 进度长时间不动的任务以 `stalled`（可重试）结束。`capabilities.ffmpeg_version` 只用于展示，能力按编码器是否可用判断。
 - **状态**：`queued → running → verifying → succeeded | failed | cancelled`。失败带 `error.code` 和 `retryable`。
 
 ## drain（暂停接单）
@@ -54,7 +54,8 @@
 | `output_busy` | 任务失败：`.part` 正在被别的任务写 | 是 |
 | `no_space` | 任务失败：输出目录空间不够 | 是 |
 | `ffmpeg_failed` / `verify_failed` | 任务失败：编码失败 / 成品校验不过 | 是 |
-| `thermal` / `preempted` | 任务失败：温控暂停太久或到硬上限 / 被 mobile-mcp 抢占 | 是 |
+| `stalled` | 任务失败：ffmpeg 进度长时间不动（看门狗判卡死，已停止） | 是 |
+| `thermal` / `preempted` | 任务失败：过热持续或到硬上限（worker 已停止任务，不暂停） / 被 mobile-mcp 抢占 | 是 |
 | `worker_lost` / `worker_restarted` | 任务失败：失联 / worker 重启 | 是 |
 | `cancelled` | 被取消 | 否 |
 

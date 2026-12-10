@@ -1,7 +1,8 @@
-"""worker 运行期行为：温控（降速 / 暂停 / 续跑 / 停止）、互斥、亮屏、失败清理、重启、字幕外挂、空间、手动暂停。"""
+"""worker 运行期行为：温控（降速只上报、过热和硬上限停止，不 SIGSTOP）、看门狗、互斥、亮屏、失败清理、重启、字幕外挂、空间、手动暂停。"""
 
 import json
 import os
+import signal
 import time
 import unittest
 
@@ -162,24 +163,6 @@ class WorkerBehaviour(Harness):
         done = self.wait(req["id"])
         self.assertEqual(done["error"]["code"], "thermal")
 
-    def test_hot_battery_pauses_then_resumes(self):
-        self.env.set_ctl(slow_seconds=2)
-        _, _, req = self.submit(slow=True)
-        self.wait(req["id"], ("running",))
-        self.env.set_ctl(slow_seconds=2, battery_temp=44.0)
-        job = self.wait_progress(req["id"], lambda p: p.get("throttle") == "paused")
-        self.assertEqual(job["state"], "running", "暂停时任务仍是 running")
-        caps = self.c.capabilities()
-        self.assertEqual(caps["device"]["throttle"], "paused")
-        self.assertEqual(caps["device"]["battery_temp_c"], 44.0)
-        before = job["progress"]["out_time_s"]
-        time.sleep(0.6)
-        self.assertEqual(self.c.get(req["id"])["progress"]["out_time_s"], before, "暂停期间不前进")
-        self.env.set_ctl(slow_seconds=2, battery_temp=36.0)
-        done = self.wait(req["id"])
-        self.assertEqual(done["state"], "succeeded", done)
-        self.assertGreater(done["progress"]["paused_s"], 0.3)
-
     def test_battery_blocks_new_jobs(self):
         self.env.set_ctl(battery_temp=41.0)
         status, body, _ = self.submit()
@@ -325,30 +308,107 @@ class Fencing(Harness):
         self.assertNotIn("fence-1.d1", self.worker.jobs)
 
 
-class PauseTooLong(Harness):
-    cfg_over = {"throttle": {"max_pause_s": 0.5}}
+class _SignalLog:
+    """记下 worker 发给 ffmpeg 进程组的信号（worker 在本进程里跑）。"""
 
-    def test_long_pause_gives_job_back(self):
+    def __enter__(self):
+        self.sent = []
+        self.orig = tow_worker._signal_group
+
+        def rec(proc, sig):
+            self.sent.append(sig)
+            return self.orig(proc, sig)
+
+        tow_worker._signal_group = rec
+        return self
+
+    def __exit__(self, *_exc):
+        tow_worker._signal_group = self.orig
+
+
+class HotStops(Harness):
+    """过热不再 SIGSTOP 暂停 ffmpeg（M-736：MediaCodec 被暂停 / 继续十来次后卡死），持续 hot_confirm_s 就停止、交回重排。"""
+    cfg_over = {"throttle": {"hot_confirm_s": 0.5}, "cpu": {"threads": 4}}
+
+    def test_hot_battery_stops_job_without_sigstop(self):
+        with _SignalLog() as sig:
+            self.env.set_ctl(slow_seconds=30)
+            _, _, req = self.submit(slow=True)
+            self.wait(req["id"], ("running",))
+            self.env.set_ctl(slow_seconds=30, battery_temp=44.0)
+            job = self.wait_progress(req["id"], lambda p: p.get("throttle") == "reduced")
+            self.assertEqual(job["state"], "running")
+            self.assertNotIn("paused_s", job["progress"])
+            done = self.wait(req["id"])
+        self.assertEqual((done["state"], done["error"]["code"], done["error"]["retryable"]), ("failed", "thermal", True), done)
+        self.assertIn("电池 44.0°C", done["error"]["message"])
+        self.assertNotIn(signal.SIGSTOP, sig.sent, "温控不能暂停 ffmpeg")
+        self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".part")])
+        self.assertEqual(self.env.awake_log()[-1], "stop")
+        self.assertEqual(self.c.capabilities()["device"]["throttle"], "none")
+        self.assertIn("battery:44C", self.c.capabilities()["health_reasons"], "凉下来之前不接新任务")
+
+    def test_short_hot_spike_does_not_stop(self):
+        with _SignalLog() as sig:
+            self.env.set_ctl(slow_seconds=2)
+            _, _, req = self.submit(slow=True)
+            self.wait(req["id"], ("running",))
+            self.env.set_ctl(slow_seconds=2, battery_temp=44.0)
+            self.wait_progress(req["id"], lambda p: p.get("throttle") == "reduced")
+            self.env.set_ctl(slow_seconds=2, battery_temp=36.0)     # 不到 hot_confirm_s 就降下来
+            done = self.wait(req["id"])
+        self.assertEqual(done["state"], "succeeded", done)
+        self.assertNotIn(signal.SIGSTOP, sig.sent)
+
+    def test_retry_after_thermal_stop_halves_decode_threads(self):
+        self.env.set_ctl(slow_seconds=30)
         _, _, req = self.submit(slow=True)
         self.wait(req["id"], ("running",))
-        self.env.set_ctl(battery_temp=45.0)
-        done = self.wait(req["id"])
-        self.assertEqual((done["error"]["code"], done["error"]["retryable"]), ("thermal", True))
-        self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".part")])
+        self.env.set_ctl(slow_seconds=30, battery_temp=44.0)
+        self.assertEqual(self.wait(req["id"])["error"]["code"], "thermal")
+        # 调度服务重排后再派过来：新的 worker 任务 id，同一部片
+        self.env.set_ctl(slow_seconds=0.5)
+        again = worker_fixture.hdr_request("j-retry-1", req["source"]["path"], req["output"]["basename"])
+        status, body = self.c.call("POST", "/v1/jobs", again)
+        self.assertEqual(status, 202, body)
+        self.assertEqual(self.wait(again["id"])["state"], "succeeded")
+        threads = [c[c.index("-threads") + 1] for c in self.env.ffmpeg_calls() if "-threads" in c and "-i" in c]
+        self.assertEqual(threads, ["4", "2"], "第一次按配置 4 线程，过热停过一次后减半")
 
 
 class Reduced(Harness):
-    cfg_over = {"throttle": {"duty_period_s": 0.6, "reduce_duty": 0.5}}
-
-    def test_warm_battery_reduces_but_finishes(self):
-        # 开跑前电池 41°C 不接任务；先凉着提交，跑起来后再升温
-        self.env.set_ctl(slow_seconds=1.5)
-        _, _, req = self.submit(slow=True)
-        self.wait(req["id"], ("running",))
-        self.env.set_ctl(slow_seconds=1.5, battery_temp=41.0)
-        self.wait_progress(req["id"], lambda p: p.get("throttle") == "reduced")
-        done = self.wait(req["id"])
+    def test_warm_battery_only_reports_and_finishes(self):
+        # 开跑前电池 41°C 不接任务；先凉着提交，跑起来后再升温：只报 reduced，不动 ffmpeg，照常跑完
+        with _SignalLog() as sig:
+            self.env.set_ctl(slow_seconds=1.5)
+            _, _, req = self.submit(slow=True)
+            self.wait(req["id"], ("running",))
+            self.env.set_ctl(slow_seconds=1.5, battery_temp=41.0)
+            self.wait_progress(req["id"], lambda p: p.get("throttle") == "reduced")
+            done = self.wait(req["id"])
         self.assertEqual(done["state"], "succeeded", done)
+        self.assertEqual(sig.sent, [], "降速档不发任何信号")
+
+
+class Watchdog(Harness):
+    """ffmpeg 卡死（进度不动、成品不再写）：stall_s 秒后停止任务，stalled（可重试），并报原因。"""
+    cfg_over = {"watchdog": {"stall_s": 0.8}}
+
+    def test_stalled_ffmpeg_is_stopped_and_reported(self):
+        self.env.set_ctl(slow_seconds=30, stall_after_s=0.4)
+        _, _, req = self.submit(slow=True)
+        t0 = time.time()
+        done = self.wait(req["id"])
+        self.assertEqual((done["state"], done["error"]["code"], done["error"]["retryable"]), ("failed", "stalled", True), done)
+        self.assertIn("判定卡死", done["error"]["message"])
+        self.assertLess(time.time() - t0, 15)
+        self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".part")])
+        self.assertEqual(self.env.awake_log()[-1], "stop")
+
+    def test_slow_but_moving_job_is_not_stopped(self):
+        self.env.set_ctl(slow_seconds=2)              # 进度一直在动，总时长超过 stall_s
+        _, _, req = self.submit(slow=True)
+        self.assertEqual(self.wait(req["id"])["state"], "succeeded")
 
 
 class MissingEncoder(Harness):

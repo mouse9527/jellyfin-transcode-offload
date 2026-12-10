@@ -2,7 +2,8 @@
 
 读输入文件（或 http URL）里的假 ffprobe JSON，按参数（-profile:v、-level:v、-vf scale、-ac、-f）写出假成品，
 -progress pipe:1 的进度打到 stdout。ctl.json 控制：seconds（总时长）、exit（退出码）、
-level_override（成品 level 整数）、duration_delta（成品时长偏差）、slow_seconds（输入路径含 slow 时）。
+level_override（成品 level 整数）、duration_delta（成品时长偏差）、slow_seconds（输入路径含 slow 时）、
+stall_after_s（跑这么多秒后卡死：进度不再前进、也不退出，模拟 MediaCodec 卡住）。
 每次调用把参数追加到 ctl.json 同目录的 ffmpeg_calls.jsonl。
 """
 import json
@@ -63,7 +64,15 @@ while i < len(args):
 slow = "slow" in src or any("slow" in path for _, path in outputs)
 total = float(ctl.get("slow_seconds", 30)) if slow else float(ctl.get("seconds", 0.3))
 steps = max(1, int(total / 0.05))
+stall_after = ctl.get("stall_after_s")
+t_start = time.time()
 for n in range(steps):
+    if stall_after is not None and time.time() - t_start >= float(stall_after):
+        stuck = duration * n / steps
+        while True:                    # 卡死：进度行照打，但 out_time 不动；等 worker 来杀
+            sys.stdout.write("out_time_us=%d\nspeed=0.00x\nprogress=continue\n" % int(stuck * 1e6))
+            sys.stdout.flush()
+            time.sleep(0.1)
     t = duration * (n + 1) / steps
     sys.stdout.write("out_time_us=%d\nspeed=1.70x\nprogress=continue\n" % int(t * 1e6))
     sys.stdout.flush()

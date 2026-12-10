@@ -18,8 +18,9 @@
     "battery_reduce_c": 40, "battery_pause_c": 43, "battery_resume_c": 38.5,
     "cpu_reduce_c": 75, "cpu_pause_c": 85, "cpu_resume_c": 70,
     "status_reduce": 1, "status_pause": 2, "status_stop": 4,
-    "reduce_duty": 0.5, "duty_period_s": 10, "max_pause_s": 1800
+    "hot_confirm_s": 30, "retry_threads_halving": true, "min_threads": 1
   },
+  "watchdog": {"stall_s": 300},
   "thermal": {
     "read_cmd": ["su", "-c", "for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in cpu*|gpu*) cat $z/temp;; esac; done"],
     "status_cmd": ["su", "-c", "dumpsys thermalservice"],

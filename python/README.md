@@ -55,23 +55,32 @@ HDR10、AAC 声道、时长误差 ≤ max(2s, 0.5%)），通过才改名为 `<�
 
   | 档位 | 进入条件（任一） | 动作 |
   |---|---|---|
-  | 降速 `reduced` | 电池 ≥ 40°C、CPU ≥ 75°C、Thermal Status ≥ 1 | 按占空比跑：每 10 秒跑 5 秒、停 5 秒（SIGSTOP / SIGCONT） |
-  | 暂停 `paused` | 电池 ≥ 43°C、CPU ≥ 85°C、Thermal Status ≥ 2 | SIGSTOP 整个 ffmpeg 进程组 |
-  | 继续 | 电池 ≤ 38.5°C 且 CPU ≤ 70°C 且 Thermal Status = 0 | 先回降速档，再回不限（滞回，避免来回跳） |
-  | 停止 | CPU ≥ 95°C、Thermal Status ≥ 4、暂停超过 30 分钟 | 停掉任务，`thermal`（可重试），调度服务重新排队 |
+  | 降速 `reduced` | 电池 ≥ 40°C、CPU ≥ 75°C、Thermal Status ≥ 1 | **只上报**（`progress.throttle = reduced`），ffmpeg 照常跑；降到电池 ≤ 38.5°C 且 CPU ≤ 70°C 且 Thermal Status = 0 才回 `none` |
+  | 过热 | 电池 ≥ 43°C、CPU ≥ 85°C、Thermal Status ≥ 2（配置名沿用 `*_pause_c` / `status_pause`） | 持续 `hot_confirm_s`（30 秒）就停掉任务，`thermal`（可重试），调度服务重新排队；期间按 `reduced` 报 |
+  | 硬上限 | CPU ≥ 95°C、Thermal Status ≥ 4 | 马上停掉任务，`thermal`（可重试） |
 
-  开跑前电池要低于降速档、CPU 低于 75°C、Thermal Status = 0。暂停时任务仍是 `running`，`progress.throttle` / `paused_s` 和
-  `capabilities.device`（电池温度、电量、是否在充电、CPU 温度、Thermal Status、档位）都能在调度服务里看到。阈值全部可配。
+  **不再暂停 ffmpeg**：M-736 实测 `hevc_mediacodec` + ffmpeg 9.1 被 SIGSTOP / SIGCONT（原来的降速占空比 5 秒跑 / 5 秒停）
+  十来个周期后卡死、不再恢复，原来的「暂停后续跑」不可用。运行中能安全降负载的办法只有结束进程（线程数只能在启动时定），所以过热就停、交回重排：
+  - 停下后手机不接新任务，直到电池低于降速档、CPU 低于 75°C、Thermal Status = 0（和开跑前的门槛一样），凉下来再接；
+  - 同一部片在这台手机上因过热被停过 N 次，再派过来时解码线程（`-threads` / `-filter_threads`）减为 `cpu.threads` 的 1/2^N，
+    不低于 `min_threads`（`cpu.threads` 是 0 时按 CPU 核数算；`retry_threads_halving: false` 可关）。软解原片是主要热源，线程少了更凉、更慢；
+  - 代价：停了要从头转，前面的进度白费。调度服务对 `thermal` 不计 `max_attempts`，但单独计次：同一任务过热停 `max_thermal_stops`（默认 3）次就失败、
+    不再自动重排；同优先级里过热停过的往后排，单台手机时后面的片照样能派（见 SCHEDULER.md「重试」）。失败后要人工决定改阈值、加散热还是换片再重新提交。
+  - 旧配置里的 `reduce_duty` / `duty_period_s` / `max_pause_s` 不再使用，留着不报错。
+
+  `capabilities.device`（电池温度、电量、是否在充电、CPU 温度、Thermal Status、档位）和 `progress.throttle` 都能在调度服务里看到。阈值全部可配。
   电池读数来自 `battery.read_cmd`（`dumpsys battery` 或 `termux-battery-status` 的输出），没配就读 sysfs；读不到 → `battery_unreadable`（不健康）。
 
-  **为什么 v1 用「暂停后续跑」**：一部 4K 片要转一个多小时，停了重来白费前面的进度；SIGSTOP 不需要编码器配合，暂停期间 HTTP 源断开由
-  `-reconnect` 续上。兜底：暂停超过 `max_pause_s` 或续跑后 ffmpeg 出错，就按「停止后重新排队」处理（`thermal` / `ffmpeg_failed`，都可重试）。
+- 看门狗：ffmpeg 的进度（`out_time`）和成品文件（大小、修改时间）`watchdog.stall_s`（默认 300 秒）都没变，就判卡死，停掉任务，
+  `stalled`（可重试，计入调度服务的重试次数 `max_attempts`），错误信息写明停在第几秒、多久没动。看文件是为了收尾阶段（例如开了 `faststart`）
+  `out_time` 不再变、文件还在写时不误判。`stall_s: 0` 关掉。
 - 和 mobile-mcp 互斥：`pgrep -f mobilecli` 有结果就不接任务，跑的过程中出现就停（`preempted`，可重试）；
 - 手动暂停：`touch ~/.local/state/tow/paused`，删掉恢复。
 - 重启：状态在 `~/.local/state/tow/jobs.json`，重启时把没跑完的任务标成 `worker_restarted`（可重试）并删掉 `.part`。
 
 **未验证（没有实机测过，部署前要在手机上试）**：
-- MediaCodec 硬编（`hevc_mediacodec`）下用 SIGSTOP 暂停几分钟到几十分钟后再 SIGCONT，编码能不能接着跑、成品是否完整；
+- ~~MediaCodec 硬编下 SIGSTOP / SIGCONT 后能否续跑~~：M-736 已实测不行（十来个周期后卡死），温控已改成不暂停；
+- 过热停下再重排、解码线程减半后，整片能不能在电池停充（约 45°C）之前转完；看门狗 300 秒在实机上是否合适；
 - `taskset`、`nice` 在 Termux 里能不能用、对 ffmpeg 线程是否生效（toybox / util-linux 版本不同）；
 - `-threads` 对 4K HEVC 10bit 软解的 CPU 占用和速度的影响；温控默认阈值是否能让电池保持在能充电的温度；
 - 读电池温度的方式（`su -c dumpsys battery` / `termux-battery-status` / sysfs）在两台手机上哪个能用；

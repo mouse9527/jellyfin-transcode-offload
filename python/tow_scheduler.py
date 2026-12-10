@@ -50,6 +50,9 @@ DEFAULT_CONFIG = {
     "workers": [],
     "path_map": [],
     "max_attempts": 3,
+    # 同一任务因过热（thermal）被 worker 停止的次数上限：到了就失败、不再自动重排（0 = 不限）。
+    # worker 过热会停掉任务、从头再转（M-736：不能 SIGSTOP 暂停），不设上限的话一部总是转不完的长片会反复占住队首
+    "max_thermal_stops": 3,
     "tick_s": 5.0,
     "health_s": 60.0,
     "lost_after_s": 900.0,
@@ -229,6 +232,11 @@ CREATE TABLE IF NOT EXISTS fenced (
     id TEXT PRIMARY KEY,
     created REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS thermal_stops (
+    job_id TEXT PRIMARY KEY,
+    n INTEGER NOT NULL,
+    last REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -254,6 +262,28 @@ class Store:
     def x(self, sql, args=()):
         with self.lock:
             return self.db.execute(sql, args).rowcount
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """几条写入要么都生效、要么都不生效。整段持有库锁（别的线程的读写等它结束），出异常就回滚。不支持嵌套。
+        COMMIT 也在异常处理里：提交失败（例如 SQLITE_BUSY）时 SQLite 会把事务留着，必须在放锁之前回滚，
+        否则这条共享连接一直停在没提交的事务里——之后别的写入（例如 drain 开关）会混进这笔事务，重启后跟着丢。"""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self.db.execute("COMMIT")
+            except BaseException:
+                self._rollback_quietly()
+                raise
+
+    def _rollback_quietly(self):
+        if not self.db.in_transaction:
+            return
+        try:
+            self.db.execute("ROLLBACK")
+        except sqlite3.Error as e:   # 回滚本身也失败：记下来，抛出原来的错误
+            tow_api.log("回滚失败：%r" % e)
 
 
 def _j(v):
@@ -656,24 +686,58 @@ class Scheduler:
                 return
             self._failed_remote(r, {"code": "worker_lost", "message": "worker %s 上任务被取消" % w.name, "retryable": True}, now)
 
+    def _thermal_stops(self, job_id):
+        rows = self.store.q("SELECT n FROM thermal_stops WHERE job_id=?", (job_id,))
+        return int(rows[0]["n"]) if rows else 0
+
     def _failed_remote(self, r, error, now):
         decision, attempts = failure_decision(error, int(r["attempts"]), int(self.cfg["max_attempts"]))
         ts = tow_api.utc_now()
+        thermal = error.get("code") == "thermal" and error.get("retryable")
+        if not thermal:
+            self._apply_failure(r, error, decision, attempts, ts, now, None)
+            return
+        # 过热不计 max_attempts（环境原因），但单独计次：同一任务过热停止到上限就不再自动重排，免得一直占住队首。
+        # 读计数、改任务状态、写计数在同一个事务里：要么都生效，要么都不生效（任务还是 running、下一轮照样能看到这次过热），
+        # 不会出现「任务已经重排、计数没写上」而漏记一次
+        with self.store.transaction():
+            thermal_n = self._thermal_stops(r["id"]) + 1
+            limit = int(self.cfg.get("max_thermal_stops") or 0)
+            if limit and thermal_n >= limit:
+                err = dict(error, retryable=False,
+                           message="%s（同一任务已因过热停止 %d 次，不再自动重排；手机散热改善后可重新提交）" % (error.get("message", ""), thermal_n))
+                done = self._apply_failure(r, err, "fail_final", attempts, ts, now, thermal_n)
+            else:
+                done = self._apply_failure(r, error, decision, attempts, ts, now, thermal_n)
+            if done:
+                self._record_thermal(r["id"], thermal_n, now)
+
+    def _apply_failure(self, r, error, decision, attempts, ts, now, thermal_n):
+        """按 decision 把任务记成失败或重新排队，返回是否真的改了（任务还是读到的那次派发）。"""
+        if decision == "fail_final":
+            done = self._guarded_update(r, "state='failed', attempts=?, finished_at=?, updated_at=?, error=?", (attempts, ts, ts, _j(error)))
+            tow_api.log("任务 %s 失败：%s" % (r["id"], error.get("message")))
+            return done
         if decision == "fail":
             err = dict(error)
             if error.get("retryable"):
                 err["message"] = "%s（已重试 %d 次）" % (error.get("message", ""), attempts)
                 err["retryable"] = False
-            self._guarded_update(r, "state='failed', attempts=?, finished_at=?, updated_at=?, error=?", (attempts, ts, ts, _j(err)))
+            done = self._guarded_update(r, "state='failed', attempts=?, finished_at=?, updated_at=?, error=?", (attempts, ts, ts, _j(err)))
             tow_api.log("任务 %s 失败：%s" % (r["id"], err.get("message")))
-            return
+            return done
         excluded = json.loads(r["excluded"] or "[]")
         if r["assigned_to"] and r["assigned_to"] not in excluded:
             excluded.append(r["assigned_to"])
-        self._guarded_update(r, "state='queued', attempts=?, assigned_to=NULL, worker_job_id=NULL, updated_at=?, error=?, "
-                                "excluded=?, not_before=?, last_seen=NULL",
-                             (attempts, ts, _j(error), json.dumps(excluded), now + float(self.cfg["retry_backoff_s"])))
-        tow_api.log("任务 %s 在 %s 上失败（%s），重新排队" % (r["id"], r["assigned_to"], error.get("code")))
+        done = self._guarded_update(r, "state='queued', attempts=?, assigned_to=NULL, worker_job_id=NULL, updated_at=?, error=?, "
+                                       "excluded=?, not_before=?, last_seen=NULL",
+                                    (attempts, ts, _j(error), json.dumps(excluded), now + float(self.cfg["retry_backoff_s"])))
+        tow_api.log("任务 %s 在 %s 上失败（%s%s），重新排队" % (r["id"], r["assigned_to"], error.get("code"),
+                                                         "，第 %d 次过热" % thermal_n if thermal_n else ""))
+        return done
+
+    def _record_thermal(self, job_id, n, now):
+        self.store.x("INSERT OR REPLACE INTO thermal_stops (job_id, n, last) VALUES (?,?,?)", (job_id, n, now))
 
     def _check_committed(self, r, result):
         """http 方式：worker 说成功了，要存储端确实收到了这个成品（大小一致）。"""
@@ -831,7 +895,9 @@ class Scheduler:
         if not idle:
             return
         queued = self.store.q("SELECT * FROM jobs WHERE state='queued' AND not_before<=? ORDER BY created_at", (now,))
-        queued = sorted(queued, key=lambda r: (-int(json.loads(r["request"]).get("priority", 0)), r["created_at"]))
+        # 同优先级里，因过热停过的往后排（停过的次数少的先派），免得一部总是过热的长片在手机凉下来后又抢回队首
+        hot = {r["job_id"]: int(r["n"]) for r in self.store.q("SELECT job_id, n FROM thermal_stops")}
+        queued = sorted(queued, key=lambda r: (-int(json.loads(r["request"]).get("priority", 0)), hot.get(r["id"], 0), r["created_at"]))
         for r in queued:
             if not idle:
                 return
@@ -969,6 +1035,7 @@ class Scheduler:
         cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - float(self.cfg["retain_days"]) * 86400))
         self.store.x("DELETE FROM jobs WHERE state IN ('succeeded','failed','cancelled') AND updated_at < ?", (cutoff,))
         self.store.x("DELETE FROM fenced WHERE created < ?", (now - float(self.cfg["retain_days"]) * 86400,))
+        self.store.x("DELETE FROM thermal_stops WHERE job_id NOT IN (SELECT id FROM jobs)")
 
 
 def _dedupe(items):

@@ -1,8 +1,14 @@
 """调度服务：路径映射、每台并发 1、换机重试、计次规则、离线降级、失联、持久化、暂停、优先级。"""
 
+import json
+import os
+import shutil
+import sqlite3
+import tempfile
 import time
 import unittest
 
+import fake_backend
 import scheduler_fixture as sf
 import tow_scheduler
 
@@ -234,6 +240,176 @@ class Exhausted(unittest.TestCase):
         job = self.env.wait("t-1", lambda j: j["state"] in TERMINAL)
         self.assertEqual(job["state"], "succeeded", job)
         self.assertEqual(job["attempts"], 3)
+
+
+class _FlakyCommit:
+    """包一层连接：前 fail 次 COMMIT 直接报错、不真正提交，事务留在连接上（和 SQLite 遇到 SQLITE_BUSY 时一样）。"""
+
+    def __init__(self, db, fail=1):
+        self._db = db
+        self.fail = fail
+
+    def execute(self, sql, *args):
+        if sql == "COMMIT" and self.fail:
+            self.fail -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return self._db.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+class StoreTransaction(unittest.TestCase):
+    """COMMIT 失败（复审 PR #8）：回滚、放锁后连接不能还停在事务里，下一笔事务和普通写入照常。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="tow-tx-")
+        self.path = os.path.join(self.dir, "s.sqlite3")
+        self.store = tow_scheduler.Store(self.path)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def committed(self, key):
+        # 另开一条连接看：只有真正提交了的才看得到
+        db = sqlite3.connect(self.path)
+        try:
+            return db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        finally:
+            db.close()
+
+    def test_commit_failure_rolls_back_and_next_transaction_works(self):
+        real = self.store.db
+        self.store.db = _FlakyCommit(real)
+        with self.assertRaises(sqlite3.OperationalError):
+            with self.store.transaction():
+                self.store.x("INSERT INTO settings (key, value) VALUES ('a', '1')")
+        self.assertFalse(real.in_transaction, "提交失败后要回滚，不能还停在事务里")
+        self.assertIsNone(self.committed("a"))
+        self.assertEqual(self.store.q("SELECT * FROM settings WHERE key='a'"), [])
+        # 下一笔事务能开、能提交（不会报「事务已开启」）
+        with self.store.transaction():
+            self.store.x("INSERT INTO settings (key, value) VALUES ('b', '2')")
+        self.assertEqual(tuple(self.committed("b")), ("2",))
+        # 事务之外的普通写入（例如 drain 开关）是自动提交的，不会混进没提交的事务
+        self.store.x("INSERT INTO settings (key, value) VALUES ('drain', '{}')")
+        self.assertFalse(real.in_transaction)
+        self.assertEqual(tuple(self.committed("drain")), ("{}",))
+
+    def test_exception_inside_rolls_back(self):
+        with self.assertRaises(RuntimeError):
+            with self.store.transaction():
+                self.store.x("INSERT INTO settings (key, value) VALUES ('c', '3')")
+                raise RuntimeError("boom")
+        self.assertFalse(self.store.db.in_transaction)
+        self.assertIsNone(self.committed("c"))
+
+
+class AlwaysHotFake(fake_backend.FakeBackend):
+    """名字里带 Hot 的片每次跑都因过热被 worker 停掉（thermal，可重试），其它片正常。"""
+
+    def submit(self, request):
+        out = super().submit(request)
+        if out[0] == 202 and "Hot" in request["source"]["path"]:
+            with self.lock:
+                self.fail_plan[request["id"]] = ("thermal", True)
+        return out
+
+
+class ThermalLoop(unittest.TestCase):
+    """单台手机、两部片（复审 PR #8）：一部总在转完前过热，不能无限重排、一直占住队首，后面的片要能派出去。"""
+
+    def setUp(self):
+        self.env = sf.Env(n_workers=1, fake_cls=AlwaysHotFake, max_thermal_stops=3)
+
+    def tearDown(self):
+        self.env.cleanup()
+
+    def test_repeatedly_hot_job_gives_way_then_fails(self):
+        fake = self.env.fakes["phone-a"]
+        self.env.client.submit(sf.request("hot-1", name="Hot (2020)"))
+        deadline = time.time() + 10
+        while not fake.submits and time.time() < deadline:      # 先让这部片派出去、在跑
+            time.sleep(0.01)
+        self.env.client.submit(sf.request("cool-1", name="Cool (2021)"))     # 同优先级、提交得更晚
+        cool = self.env.wait("cool-1", lambda j: j["state"] in TERMINAL)
+        hot = self.env.wait("hot-1", lambda j: j["state"] in TERMINAL)
+        self.assertEqual(cool["state"], "succeeded", cool)
+        self.assertEqual(hot["state"], "failed", hot)
+        self.assertEqual(hot["error"]["code"], "thermal")
+        self.assertFalse(hot["error"]["retryable"], "到上限就不再自动重排")
+        self.assertIn("已因过热停止 3 次", hot["error"]["message"])
+        hot_runs = [r for r in fake.submits if "Hot" in r["source"]["path"]]
+        self.assertEqual(len(hot_runs), 3)
+        # 过热停过一次之后，后提交的片先派，不用等这部片耗完 3 次
+        order = ["hot" if "Hot" in r["source"]["path"] else "cool" for r in fake.submits]
+        self.assertEqual(order[:2], ["hot", "cool"], order)
+        self.assertLessEqual(cool["finished_at"], hot["finished_at"])
+
+    def test_count_write_failure_rolls_back_and_counts_once(self):
+        # 改任务状态和写过热计数在同一个事务里（复审 PR #8）：计数写失败时任务状态一起回滚，
+        # 下一轮再看到这次过热时只计一次——漏计会多派一次（4 次），重复计会少派一次（2 次）
+        store = self.env.sched.store
+        orig = store.x
+        failed = []
+
+        def flaky(sql, args=()):
+            if not failed and sql.startswith("INSERT OR REPLACE INTO thermal_stops"):
+                failed.append(sql)
+                raise sqlite3.OperationalError("database is locked")
+            return orig(sql, args)
+
+        store.x = flaky
+        try:
+            self.env.client.submit(sf.request("hot-3", name="Hot (2023)"))
+            hot = self.env.wait("hot-3", lambda j: j["state"] in TERMINAL)
+        finally:
+            store.x = orig
+        self.assertTrue(failed, "要真的模拟到写计数失败")
+        self.assertEqual((hot["state"], hot["error"]["retryable"]), ("failed", False), hot)
+        self.assertIn("已因过热停止 3 次", hot["error"]["message"])
+        self.assertEqual(len(self.env.fakes["phone-a"].submits), 3, "这次过热没漏计、也没重复计")
+        self.assertEqual(self.env.sched._thermal_stops("hot-3"), 3)
+
+    def test_rollback_keeps_job_on_its_dispatch(self):
+        # 事务回滚后任务还是 running、还挂在原派发上（不是已经重排、计数却丢了）
+        sched = self.env.sched
+        sched.stop_event.set()
+        sched.kick.set()
+        time.sleep(0.2)
+        now = tow_scheduler.tow_api.utc_now()
+        sched.store.x("INSERT INTO jobs (id, request, state, created_at, updated_at, assigned_to, worker_job_id, dispatches) "
+                      "VALUES (?,?,?,?,?,?,?,?)", ("rb-1", json.dumps(sf.request("rb-1")), "running", now, now, "phone-a", "rb-1.d1", 1))
+        row = sched.store.q("SELECT * FROM jobs WHERE id='rb-1'")[0]
+        orig = sched._record_thermal
+
+        def boom(*_a):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        sched._record_thermal = boom
+        with self.assertRaises(sqlite3.OperationalError):
+            sched._failed_remote(row, {"code": "thermal", "message": "hot", "retryable": True}, time.time())
+        sched._record_thermal = orig
+        job = sched.store.q("SELECT state, worker_job_id FROM jobs WHERE id='rb-1'")[0]
+        self.assertEqual((job["state"], job["worker_job_id"]), ("running", "rb-1.d1"))
+        self.assertEqual(sched._thermal_stops("rb-1"), 0)
+        sched._failed_remote(row, {"code": "thermal", "message": "hot", "retryable": True}, time.time())
+        job = sched.store.q("SELECT state, worker_job_id FROM jobs WHERE id='rb-1'")[0]
+        self.assertEqual((job["state"], job["worker_job_id"]), ("queued", None))
+        self.assertEqual(sched._thermal_stops("rb-1"), 1)
+        sched._failed_remote(row, {"code": "thermal", "message": "hot", "retryable": True}, time.time())
+        self.assertEqual(sched._thermal_stops("rb-1"), 1, "同一次派发的过热再报一次不重复计")
+
+    def test_limit_zero_means_unlimited(self):
+        self.env.sched.cfg["max_thermal_stops"] = 0
+        self.env.client.submit(sf.request("hot-2", name="Hot (2022)"))
+        fake = self.env.fakes["phone-a"]
+        deadline = time.time() + 10
+        while time.time() < deadline and len(fake.submits) < 5:
+            time.sleep(0.05)
+        self.assertGreaterEqual(len(fake.submits), 5)
+        self.assertNotIn(self.env.client.get("hot-2")["state"], TERMINAL)
+        self.env.client.cancel("hot-2")
 
 
 class Paused(unittest.TestCase):
