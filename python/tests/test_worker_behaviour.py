@@ -274,10 +274,20 @@ class WorkerBehaviour(Harness):
         _, _, req = self.submit(slow=True)
         self.wait(req["id"], ("running",))
         part = os.path.join(self.dir_of(req), "A (2020) slow - 2160p HEVC HDR10.mp4.part")
+        # 任务先进 running 再占 .part、记进状态文件：等两件事都发生了再「杀进程」
+        state_file = os.path.join(self.env.cfg["state_dir"], "jobs.json")
+        saved = None
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if os.path.exists(part):
+                with open(state_file, encoding="utf-8") as f:
+                    saved = json.load(f)
+                if part in saved.get("parts", {}).get(req["id"], []):
+                    break
+            time.sleep(0.05)
         self.assertTrue(os.path.exists(part))
+        self.assertIn(part, saved["parts"][req["id"]])
         # 模拟进程被杀：不走正常的取消，直接丢掉对象、用同一个 state_dir 重新起
-        with open(os.path.join(self.env.cfg["state_dir"], "jobs.json"), encoding="utf-8") as f:
-            saved = json.load(f)
         old = self.worker
         self.stop()
         deadline = time.time() + 20
