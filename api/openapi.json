@@ -34,7 +34,7 @@
           "200": {"description": "同一个 id、同样的请求已经提交过，返回现有任务", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
           "400": {"description": "请求不合法（含多余字段，例如 ffmpeg 参数）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "401": {"$ref": "#/components/responses/Unauthorized"},
-          "409": {"description": "id 已被另一份不同的请求占用（code=id_conflict）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "id 已被另一份不同的请求占用，或这个 id 之前被 DELETE 过（当时还没有这个任务，已封住）（code=id_conflict）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "422": {"description": "目标规格超出这个后端的能力（code=unsupported_target）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "503": {"description": "暂时不能接任务（code=busy / unhealthy / draining，retryable=true）。draining = 调度服务暂停接单（管理员打开了 drain），可能带 Retry-After（秒）；调用方按「稍后用同一个 id 重交」处理，不算失败。同一个 id、同样的请求重交（取回已有任务）不受 drain 影响，照常回 200", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
@@ -56,7 +56,7 @@
       },
       "delete": {
         "operationId": "cancelJob",
-        "summary": "取消任务并删除暂存文件（.part）；已结束的任务原样返回，不删成品",
+        "summary": "取消任务并删除暂存文件（.part）；已结束的任务原样返回，不删成品。没有这个任务时回 404，并封住这个 id：之后同 id 的提交一律 409 id_conflict（调用方据此确认还在路上的旧提交不会再入队）",
         "responses": {
           "200": {"description": "取消后的任务（或已结束的任务）", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}},
           "401": {"$ref": "#/components/responses/Unauthorized"},
