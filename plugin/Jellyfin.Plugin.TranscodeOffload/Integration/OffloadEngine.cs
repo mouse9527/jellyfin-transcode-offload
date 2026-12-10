@@ -171,6 +171,11 @@ public sealed class OffloadEngine : IDisposable
         }
 
         var now = DateTime.UtcNow;
+        if (RelocatedTo(path, now))
+        {
+            return false; // 台账里某条的原片改名成了这个文件：已改到新路径，不当新片
+        }
+
         if (File.GetLastWriteTimeUtc(path) > now.AddMinutes(-rules.MinFileAgeMinutes))
         {
             return false; // 可能还在拷贝
@@ -323,6 +328,7 @@ public sealed class OffloadEngine : IDisposable
                             await VerifyAsync(e, ct).ConfigureAwait(false);
                             break;
                         case EntryState.AwaitingLink:
+                            EnsureSource(e, now);
                             if (e.Link is { Interrupted: true })
                             {
                                 // 上次链接做了一半（Jellyfin 重启、异常）：先撤回原样，再按现状重新判断
@@ -412,6 +418,7 @@ public sealed class OffloadEngine : IDisposable
             var now = DateTime.UtcNow;
             foreach (var e in Ledger.Entries().Where(x => x.State == EntryState.Done))
             {
+                EnsureSource(e, now);
                 var facts = _linker.Inspect(e.SourcePath, e.OutputPath ?? e.ExpectedOutputPath, Config.PreferOutputAsDefault, out _, out _);
                 if (!facts.OutputListedBySource && !facts.SameItem)
                 {
@@ -433,6 +440,82 @@ public sealed class OffloadEngine : IDisposable
         {
             _gate.Release();
         }
+    }
+
+    // ------------------------------------------------------------------ 原片改名：按新路径找回原片
+
+    /// <summary>
+    /// 原片还在台账记的路径就什么都不做；不在了（比如为了默认播成品人工给原片改了名），按大小在原目录里找回，
+    /// 找到恰好一个就把台账改到新路径。返回 true = 台账路径上现在有原片。认不出（多个同样大小的）打 source_ambiguous 标记。
+    /// 调用方持有 _gate。
+    /// </summary>
+    private bool EnsureSource(LedgerEntry e, DateTime now)
+    {
+        if (File.Exists(e.SourcePath))
+        {
+            return true;
+        }
+
+        var dir = Path.GetDirectoryName(e.SourcePath);
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+        {
+            return false;
+        }
+
+        var candidates = new DirectoryInfo(dir).EnumerateFiles()
+            .Where(f => SourceRelocator.IsVideo(f.Name))
+            .Select(f => new SourceCandidate { Path = Path.Combine(dir, f.Name), SizeBytes = f.Length })
+            .ToList();
+        var taken = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var other in Ledger.Entries().Where(x => !ReferenceEquals(x, e)))
+        {
+            taken.Add(other.SourcePath);
+            taken.Add(other.OutputPath ?? other.ExpectedOutputPath);
+        }
+
+        var (status, found) = SourceRelocator.Pick(e, candidates, taken);
+        if (status == SourceRelocator.Ambiguous)
+        {
+            Ledger.SetFlag(e.SourcePath, "source_ambiguous", e.Hits, now);
+            return false;
+        }
+
+        if (status != SourceRelocator.Found || found is null)
+        {
+            return false;
+        }
+
+        var old = e.SourcePath;
+        Ledger.ClearFlag(old);
+        e.SourcePath = found;
+        if (_library.FindByPath(found, false) is { } item)
+        {
+            e.SourceItemId = item.Id.ToString("N");
+        }
+
+        e.UpdatedUtc = now;
+        e.Notes.Add("原片改名了：" + Path.GetFileName(old) + " → " + Path.GetFileName(found) + "，台账已改到新路径");
+        _logger.LogInformation("原片 {Old} 改名为 {New}，台账已跟着改", old, found);
+        Ledger.Save();
+        return true;
+    }
+
+    /// <summary>扫库遇到台账里没有的文件时：先看是不是台账里某条原片改名后的新路径。</summary>
+    private bool RelocatedTo(string path, DateTime now)
+    {
+        var dir = Path.GetDirectoryName(path);
+        foreach (var e in Ledger.Entries())
+        {
+            if (string.Equals(Path.GetDirectoryName(e.SourcePath), dir, StringComparison.Ordinal)
+                && !File.Exists(e.SourcePath)
+                && EnsureSource(e, now)
+                && string.Equals(e.SourcePath, path, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // ------------------------------------------------------------------ 停用 / 卸载前：撤销链接、核对
@@ -467,6 +550,7 @@ public sealed class OffloadEngine : IDisposable
                     PrimaryPath = e.Link.PrimaryPath,
                     AlternateId = e.Link.AlternateId,
                     AlternatePath = e.Link.AlternatePath,
+                    Refs = e.Link.Refs,
                     Status = status,
                     Problems = problems,
                 });

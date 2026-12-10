@@ -26,6 +26,12 @@ public static class JobStateMachine
     public static readonly TimeSpan SubmitRetryBackoff = TimeSpan.FromMinutes(10);
     public const int MaxVerifyFailures = 30;
 
+    /// <summary>默认播的是原片时给人看的处理办法（12.4 的排序规则见 VersionLinkPlanner）。</summary>
+    public const string SourceDefaultHint =
+        "Jellyfin 按文件名归组，主版本是原片，默认会播原片（原片文件名和文件夹名相同，或原片名里的分辨率比成品高）。"
+        + "插件改不了这个顺序：把原片改名成「<文件夹名> - 原片」这类不带 1080p / 2160p 等分辨率字样的名字后重新扫库，"
+        + "成品（名字带 1080p）就排第一；插件会按大小找回改名后的原片，复查通过后完成";
+
     public static void ApplyRemote(LedgerEntry e, RemoteJob remote, DateTime now, int maxAttempts)
     {
         e.RemoteState = remote.State;
@@ -199,7 +205,7 @@ public static class JobStateMachine
                 // 不算完成：留在 AwaitingLink，每轮复查；原片改名重扫后主版本变成成品就完成
                 e.State = EntryState.AwaitingLink;
                 e.ErrorCode = "default_is_source";
-                e.ErrorMessage = "Jellyfin 按文件名归组，主版本是原片（原片文件名和文件夹名相同），默认会播原片；把原片改名加规格标签（如「<文件夹名> - 2160p Remux」）后重新扫库";
+                e.ErrorMessage = SourceDefaultHint;
                 break;
             case LinkDecision.SourceMissing:
                 e.State = EntryState.Failed;

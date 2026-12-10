@@ -17,6 +17,10 @@ public class VersionLinkPlannerTests
     public void SourceMissing() => Assert.Equal(LinkDecision.SourceMissing, VersionLinkPlanner.Decide(F(src: false)));
 
     [Fact]
+    public void RenamedSourceNotIndexedYetWaits()
+        => Assert.Equal(LinkDecision.Wait, VersionLinkPlanner.Decide(new LinkFacts { SourceFound = false, SourceFileExists = true, OutputFound = true, PreferOutputPrimary = true }));
+
+    [Fact]
     public void OutputNotIndexedYetWaits() => Assert.Equal(LinkDecision.Wait, VersionLinkPlanner.Decide(F(outp: false)));
 
     [Fact]

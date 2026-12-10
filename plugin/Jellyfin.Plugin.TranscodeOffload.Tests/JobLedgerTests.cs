@@ -69,7 +69,8 @@ public sealed class JobLedgerTests : IDisposable
         e.Link = new LinkJournal
         {
             Mode = "output_primary", PrimaryId = Guid.NewGuid(), AlternateId = a, AlternatePrevLinks = { Guid.NewGuid() },
-            Step = LinkJournal.AlternateSaved,
+            Step = LinkJournal.RefsPlanned,
+            Refs = { new RefChange { ParentId = Guid.NewGuid(), ParentName = "周末", Kind = RefChange.DroppedKind, Indexes = { 2, 5 } } },
         };
         ledger.Upsert(e);
         ledger.Save();
@@ -77,11 +78,13 @@ public sealed class JobLedgerTests : IDisposable
         var again = new JobLedger(path);
         again.Load();
         var j = again.Find(e.Key)!.Link!;
-        Assert.Equal(LinkJournal.AlternateSaved, j.Step);
+        Assert.Equal(LinkJournal.RefsPlanned, j.Step);
         Assert.Equal(a, j.AlternateId);
         Assert.Single(j.AlternatePrevLinks);
         Assert.True(j.Interrupted);
-        Assert.False(j.NeedsRerouteBack);
+        var r = Assert.Single(j.Refs);
+        Assert.Equal((RefChange.DroppedKind, "周末", false), (r.Kind, r.ParentName, r.Applied));
+        Assert.Equal(new[] { 2, 5 }, r.Indexes);
     }
 
     [Fact]

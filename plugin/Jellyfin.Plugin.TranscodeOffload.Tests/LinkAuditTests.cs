@@ -48,6 +48,7 @@ public class LinkAuditTests
     [InlineData(LinkJournal.PrimarySaved)]
     [InlineData(LinkJournal.Moved)]
     [InlineData(LinkJournal.AlternateSaved)]
+    [InlineData(LinkJournal.RefsPlanned)]
     [InlineData(LinkJournal.Rerouted)]
     public void UnfinishedStepsAreInterrupted(string step)
     {
@@ -57,12 +58,29 @@ public class LinkAuditTests
     }
 
     [Fact]
-    public void RerouteBackOnlyWhenSourceWasHiddenAndReferencesMoved()
+    public void RecordedReferencesAreAudited()
     {
-        Assert.True(J(LinkJournal.Done).NeedsRerouteBack);
-        Assert.True(J(LinkJournal.Rerouted).NeedsRerouteBack);
-        Assert.False(J(LinkJournal.AlternateSaved).NeedsRerouteBack);
-        Assert.False(J(LinkJournal.Done, "source_primary").NeedsRerouteBack);
+        var playlist = Guid.NewGuid();
+        var boxset = Guid.NewGuid();
+        var j = J(LinkJournal.Done);
+        j.Refs.Add(new RefChange { ParentId = playlist, ParentName = "周末", Kind = RefChange.MovedKind, Indexes = { 1 } });
+        j.Refs.Add(new RefChange { ParentId = boxset, ParentName = "合集", Kind = RefChange.DroppedKind, Indexes = { 0 } });
+
+        var done = new Dictionary<Guid, IReadOnlyList<Guid?>?> { [playlist] = new Guid?[] { Other, P }, [boxset] = new Guid?[] { P } };
+        Assert.Equal(LinkAudit.Linked, LinkAudit.Check(j, S(null, A, Other), S(P), done).Status);
+
+        // 播放列表里还引用着被藏起来的原片、合集不在了
+        var bad = new Dictionary<Guid, IReadOnlyList<Guid?>?> { [playlist] = new Guid?[] { A, P }, [boxset] = null };
+        var (status, problems) = LinkAudit.Check(j, S(null, A, Other), S(P), bad);
+        Assert.Equal(LinkAudit.Mismatch, status);
+        Assert.Equal(2, problems.Count);
+
+        // 撤销后：两个父条目里对原片的引用都回来了才算恢复
+        j.Step = LinkJournal.RolledBack;
+        var restored = new Dictionary<Guid, IReadOnlyList<Guid?>?> { [playlist] = new Guid?[] { Other, A }, [boxset] = new Guid?[] { A, P } };
+        Assert.Equal(LinkAudit.Restored, LinkAudit.Check(j, S(), S(null, Other), restored).Status);
+        var notRestored = new Dictionary<Guid, IReadOnlyList<Guid?>?> { [playlist] = new Guid?[] { Other, P }, [boxset] = new Guid?[] { A, P } };
+        Assert.Equal(LinkAudit.Mismatch, LinkAudit.Check(j, S(), S(null, Other), notRestored).Status);
     }
 
     [Fact]

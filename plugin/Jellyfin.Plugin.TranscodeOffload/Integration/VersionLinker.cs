@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Jellyfin.Plugin.TranscodeOffload.Core;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Persistence;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.IO;
 using Microsoft.Extensions.Logging;
@@ -14,7 +15,8 @@ namespace Jellyfin.Plugin.TranscodeOffload.Integration;
 
 /// <summary>
 /// 进程内把成品挂成原片同条目的版本：和 12.4 的 /Videos/MergeVersions 同样的数据库链接（SetPrimaryVersionId +
-/// LinkedAlternateVersions + RerouteLinkedChildReferencesAsync），但不需要 API key 和管理员身份，主版本由我们指定。
+/// LinkedAlternateVersions + 把播放列表 / 合集里对被藏版本的引用改到主版本），但不需要 API key 和管理员身份，主版本由我们指定。
+/// 引用改写不用 RerouteLinkedChildReferencesAsync（它一次改完、不告诉改了哪些位置）：先把要改的父条目和位置记进日志落盘，再逐个改。
 /// 调用方（OffloadEngine）保证同一时间只做一个链接。
 ///
 /// 可恢复：动数据库前先把两边原来的样子记进链接日志（<see cref="LinkJournal"/>，存在台账里），每做完一步落一次盘。
@@ -24,13 +26,15 @@ namespace Jellyfin.Plugin.TranscodeOffload.Integration;
 public sealed class VersionLinker
 {
     private readonly ILibraryManager _library;
+    private readonly ILinkedChildrenService _linkedChildren;
     private readonly IProviderManager _providers;
     private readonly IFileSystem _fileSystem;
     private readonly ILogger<VersionLinker> _logger;
 
-    public VersionLinker(ILibraryManager library, IProviderManager providers, IFileSystem fileSystem, ILogger<VersionLinker> logger)
+    public VersionLinker(ILibraryManager library, ILinkedChildrenService linkedChildren, IProviderManager providers, IFileSystem fileSystem, ILogger<VersionLinker> logger)
     {
         _library = library;
+        _linkedChildren = linkedChildren;
         _providers = providers;
         _fileSystem = fileSystem;
         _logger = logger;
@@ -54,6 +58,7 @@ public sealed class VersionLinker
         return new LinkFacts
         {
             SourceFound = src is not null,
+            SourceFileExists = src is not null || System.IO.File.Exists(sourcePath),
             OutputFound = outp is not null,
             SameItem = src is not null && outp is not null && src.Id.Equals(outp.Id),
             OutputListedBySource = listed,
@@ -82,6 +87,15 @@ public sealed class VersionLinker
         var primary = outputPrimary ? outp : src;
         var alternate = outputPrimary ? src : outp;
 
+        // 原片改名后 Jellyfin 给新路径建了新条目，旧条目连同旧链接一起没了：旧链接改到成品上的引用还在成品上，
+        // 记进新日志（视为已改），撤销时还给改名后的原片
+        var inherited = entry.Link is { Step: LinkJournal.Done } old
+            && old.PrimaryId.Equals(primary.Id)
+            && !old.AlternateId.Equals(alternate.Id)
+            && _library.GetItemById(old.AlternateId) is null
+                ? old.Refs.Select(r => { r.Applied = true; return r; }).ToList()
+                : new List<RefChange>();
+
         var now = DateTime.UtcNow;
         var journal = new LinkJournal
         {
@@ -94,6 +108,7 @@ public sealed class VersionLinker
             PrimaryPrevPrimaryId = primary.PrimaryVersionId,
             AlternatePrevLinks = LinkIds(alternate),
             AlternatePrevPrimaryId = alternate.PrimaryVersionId,
+            Refs = inherited,
             StartedUtc = now,
             UpdatedUtc = now,
         };
@@ -129,10 +144,24 @@ public sealed class VersionLinker
         var primary = _library.GetItemById(j.PrimaryId) as Video;
         var alternate = _library.GetItemById(j.AlternateId) as Video;
 
-        // 成品当主版本时，播放列表 / 合集里对原片的引用被改到了成品上：改回原片
-        if (j.NeedsRerouteBack && primary is not null && alternate is not null)
+        // 只还原日志里记下的父条目（本次链接改过或准备改的），按现状补足数量；成品上别的引用不动
+        if (alternate is not null)
         {
-            await _library.RerouteLinkedChildReferencesAsync(primary.Id, alternate.Id).ConfigureAwait(false);
+            foreach (var c in j.Refs)
+            {
+                if (ParentOf(c.ParentId) is not { } parent)
+                {
+                    _logger.LogWarning("撤销链接时找不到播放列表 / 合集 {Name}（{Id}），跳过", c.ParentName, c.ParentId);
+                    continue;
+                }
+
+                var restored = RefEdits.Restore(parent.LinkedChildren, ManualId, WithId, NewManual, c, j.PrimaryId, j.AlternateId);
+                if (restored is not null)
+                {
+                    parent.LinkedChildren = restored.ToArray();
+                    await parent.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+                }
+            }
         }
 
         if (alternate is not null)
@@ -165,7 +194,28 @@ public sealed class VersionLinker
 
     /// <summary>按日志核对两边条目的现状。</summary>
     public (string Status, List<string> Problems) Audit(LinkJournal j)
-        => LinkAudit.Check(j, StateOf(j.PrimaryId), StateOf(j.AlternateId));
+    {
+        var parents = new Dictionary<Guid, IReadOnlyList<Guid?>?>();
+        foreach (var c in j.Refs)
+        {
+            parents[c.ParentId] = ParentOf(c.ParentId)?.LinkedChildren.Select(ManualId).ToList();
+        }
+
+        return LinkAudit.Check(j, StateOf(j.PrimaryId), StateOf(j.AlternateId), parents);
+    }
+
+    /// <summary>父条目（播放列表 / 合集），只认已经从数据库读全了子项的实例：没读全时它的空列表意思是「不知道」，写回去会清空它。</summary>
+    private Folder? ParentOf(Guid id)
+        => _library.GetItemById(id) is Folder { LinkedChildrenLoaded: true } f ? f : null;
+
+    private static Guid? ManualId(LinkedChild lc)
+        => lc.Type == LinkedChildType.Manual ? lc.ItemId : null;
+
+    private static LinkedChild WithId(LinkedChild lc, Guid id)
+        => new() { ItemId = id, Type = lc.Type };
+
+    private static LinkedChild NewManual(Guid id)
+        => new() { ItemId = id, Type = LinkedChildType.Manual };
 
     private VersionState StateOf(Guid id)
         => _library.GetItemById(id) is Video v
@@ -200,8 +250,35 @@ public sealed class VersionLinker
         await alternate.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
         Mark(j, LinkJournal.AlternateSaved, save);
 
-        // 4. 播放列表 / 合集里对备用版本的引用改到主版本
-        await _library.RerouteLinkedChildReferencesAsync(alternate.Id, primary.Id).ConfigureAwait(false);
+        // 4. 播放列表 / 合集里对备用版本的引用改到主版本：先把每个父条目要改的位置记进日志落盘，再逐个改、改完一个记一个
+        foreach (var parentId in _linkedChildren.GetManualLinkedParentIds(alternate.Id))
+        {
+            if (_library.GetItemById(parentId) is not Folder)
+            {
+                _logger.LogWarning("引用 {Alternate} 的 {Parent} 不是播放列表 / 合集，跳过", alternate.Path, parentId);
+                continue;
+            }
+
+            var parent = ParentOf(parentId)
+                ?? throw new InvalidOperationException("播放列表 / 合集 " + parentId.ToString("N") + " 读不全子项，不改引用");
+            if (RefEdits.Plan(parent.Id, parent.Name ?? string.Empty, parent.LinkedChildren, ManualId, alternate.Id, primary.Id) is { } c)
+            {
+                j.Refs.Add(c);
+            }
+        }
+
+        Mark(j, LinkJournal.RefsPlanned, save);
+
+        foreach (var c in j.Refs.Where(r => !r.Applied).ToList())
+        {
+            var parent = ParentOf(c.ParentId)
+                ?? throw new InvalidOperationException("播放列表 / 合集 " + c.ParentId.ToString("N") + " 不见了");
+            parent.LinkedChildren = RefEdits.Forward(parent.LinkedChildren, ManualId, WithId, c, alternate.Id, primary.Id).ToArray();
+            await parent.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct).ConfigureAwait(false);
+            c.Applied = true;
+            Mark(j, LinkJournal.RefsPlanned, save);
+        }
+
         Mark(j, LinkJournal.Rerouted, save);
     }
 
