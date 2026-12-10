@@ -1,0 +1,64 @@
+name: plugin
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: start fake transcode service (api v1)
+        working-directory: python
+        run: |
+          nohup python fake_backend.py --port 18080 --token ci-token > "$RUNNER_TEMP/fake.log" 2>&1 &
+          for i in $(seq 1 50); do
+            if curl -fsS -H 'Authorization: Bearer ci-token' http://127.0.0.1:18080/v1/capabilities > /dev/null; then exit 0; fi
+            sleep 0.2
+          done
+          cat "$RUNNER_TEMP/fake.log"; exit 1
+
+      - name: unit + contract tests
+        working-directory: plugin
+        env:
+          TOW_FAKE_URL: http://127.0.0.1:18080
+          TOW_FAKE_TOKEN: ci-token
+        run: dotnet test Jellyfin.Plugin.TranscodeOffload.Tests -c Release --logger "console;verbosity=normal"
+
+      - name: build plugin
+        working-directory: plugin
+        run: dotnet publish Jellyfin.Plugin.TranscodeOffload -c Release -o "$RUNNER_TEMP/out"
+
+      - name: package
+        run: |
+          mkdir -p dist/TranscodeOffload
+          cp "$RUNNER_TEMP/out/Jellyfin.Plugin.TranscodeOffload.dll" dist/TranscodeOffload/
+          python - <<'PY'
+          import json, datetime
+          meta = json.load(open("plugin/meta.json", encoding="utf-8"))
+          meta["timestamp"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          json.dump(meta, open("dist/TranscodeOffload/meta.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          PY
+          (cd dist && zip -r "transcode-offload-$(jq -r .version ../plugin/meta.json).zip" TranscodeOffload)
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jellyfin-plugin-transcode-offload
+          path: dist/*.zip
+
+      - name: fake service log
+        if: failure()
+        run: cat "$RUNNER_TEMP/fake.log" || true

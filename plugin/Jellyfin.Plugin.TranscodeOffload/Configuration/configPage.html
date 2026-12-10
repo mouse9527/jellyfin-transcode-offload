@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>Transcode Offload</title>
+</head>
+<body>
+<div id="TranscodeOffloadConfigPage" data-role="page" class="page type-interior pluginConfigurationPage"
+     data-require="emby-input,emby-button,emby-checkbox,emby-textarea">
+    <div data-role="content">
+        <div class="content-primary">
+            <div class="verticalSection">
+                <div class="sectionTitleContainer flex align-items-center">
+                    <h2 class="sectionTitle">离线转码</h2>
+                    <a is="emby-linkbutton" class="raised button-alt" href="#" id="lnkQueue" style="margin-left:1.5em;"><span>队列 &raquo;</span></a>
+                </div>
+                <p class="fieldDescription">按规则找出电视 / Chrome 不能直接播放的片子，交给转码服务（接口 v1）离线转码；成品用 Jellyfin 自带 ffprobe 校验后挂成同一条目的版本。片库对 Jellyfin 只读，成品由转码服务写入。</p>
+                <p class="fieldDescription" id="serviceInfo"></p>
+            </div>
+
+            <form id="TranscodeOffloadConfigForm">
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="Enabled" type="checkbox" is="emby-checkbox" />
+                        <span>启用</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription">总开关。关着时不扫描、不提交、不跟踪。</div>
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="text" id="ServiceUrl" label="转码服务地址" />
+                    <div class="fieldDescription">例如 http://transcode-offload.media.svc:8080</div>
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="text" id="TokenEnvVar" label="令牌环境变量名" />
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="text" id="TokenFile" label="令牌文件路径（环境变量没有时读这个）" />
+                    <div class="fieldDescription">令牌不存在插件配置里（配置文件在共享存储上）。</div>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="PreferOutputAsDefault" type="checkbox" is="emby-checkbox" />
+                        <span>默认播放成品</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription">挂版本时让成品当主版本。Jellyfin 已按文件名自己归组的条目，默认版本由 Jellyfin 决定。</div>
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="MaxSubmitPerRun" min="1" max="500" label="每次扫描最多提交" />
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="MaxAttempts" min="1" max="10" label="插件层面最多提交次数" />
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="number" id="ScanCooldownMinutes" min="0" max="1440" label="等索引时触发扫库的最短间隔（分钟，0 = 不触发）" />
+                </div>
+                <div class="inputContainer">
+                    <textarea is="emby-textarea" id="RulesJson" rows="8" label="判定口径 / 成品规格（JSON，只写要改的字段，空 = 默认）"></textarea>
+                </div>
+                <div>
+                    <button is="emby-button" type="submit" class="raised button-submit block"><span>保存</span></button>
+                    <button is="emby-button" type="button" id="btnTest" class="raised button-alt block"><span>测试转码服务连接（用已保存的设置）</span></button>
+                </div>
+            </form>
+        </div>
+    </div>
+    <script type="text/javascript">
+    (function () {
+        var pluginId = 'e8ecaa6d-c322-471d-a34b-49e9b8092548';
+        var page = document.querySelector('#TranscodeOffloadConfigPage');
+        var loaded = false;
+        var fields = ['ServiceUrl', 'TokenEnvVar', 'TokenFile', 'MaxSubmitPerRun', 'MaxAttempts', 'ScanCooldownMinutes', 'RulesJson'];
+        var checks = ['Enabled', 'PreferOutputAsDefault'];
+        var config = null;
+
+        function load() {
+            loaded = false;
+            Dashboard.showLoadingMsg();
+            ApiClient.getPluginConfiguration(pluginId).then(function (c) {
+                config = c;
+                fields.forEach(function (f) { page.querySelector('#' + f).value = c[f] == null ? '' : c[f]; });
+                checks.forEach(function (f) { page.querySelector('#' + f).checked = !!c[f]; });
+                loaded = true;
+                Dashboard.hideLoadingMsg();
+            }, function () {
+                Dashboard.hideLoadingMsg();
+                Dashboard.alert('读不到插件设置，刷新页面再试（读到之前不能保存）。');
+            });
+        }
+
+        page.addEventListener('pageshow', load);
+
+        page.querySelector('#TranscodeOffloadConfigForm').addEventListener('submit', function (e) {
+            e.preventDefault();
+            if (!loaded) { Dashboard.alert('设置还没读到，先刷新页面。'); return false; }
+            var rules = page.querySelector('#RulesJson').value.trim();
+            if (rules) {
+                try { JSON.parse(rules); } catch (err) { Dashboard.alert('判定口径不是合法的 JSON：' + err.message); return false; }
+            }
+            fields.forEach(function (f) {
+                var el = page.querySelector('#' + f);
+                config[f] = el.type === 'number' ? parseInt(el.value || '0', 10) : el.value.trim();
+            });
+            checks.forEach(function (f) { config[f] = page.querySelector('#' + f).checked; });
+            Dashboard.showLoadingMsg();
+            ApiClient.updatePluginConfiguration(pluginId, config).then(function (r) {
+                Dashboard.processPluginConfigurationUpdateResult(r);
+            }, function () {
+                Dashboard.hideLoadingMsg();
+                Dashboard.alert('保存失败。');
+            });
+            return false;
+        });
+
+        page.querySelector('#btnTest').addEventListener('click', function () {
+            var info = page.querySelector('#serviceInfo');
+            info.textContent = '连接中…';
+            ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('TranscodeOffload/Service'), dataType: 'json' }).then(function (c) {
+                info.textContent = '已连上 ' + c.implementation + '：' + (c.healthy ? '健康' : '不健康') + '，'
+                    + (c.accepting ? '接单' : '不接单') + (c.health_reasons && c.health_reasons.length ? '（' + c.health_reasons.join('、') + '）' : '')
+                    + '，在转 ' + c.running + '，排队 ' + c.queued;
+            }, function (e) {
+                info.textContent = '连不上转码服务' + (e && e.status ? '（HTTP ' + e.status + '）' : '');
+            });
+        });
+
+        page.querySelector('#lnkQueue').addEventListener('click', function (e) {
+            e.preventDefault();
+            Dashboard.navigate('configurationpage?name=TranscodeOffloadQueue');
+        });
+    })();
+    </script>
+</div>
+</body>
+</html>
