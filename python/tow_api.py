@@ -67,7 +67,7 @@ def error_body(code, message, retryable=False):
 
 class Schema:
     """JSON Schema 子集校验：$ref（文档内）、type（含数组）、enum、required、properties、
-    additionalProperties=false、pattern、minLength/maxLength、minimum/maximum、items、oneOf。"""
+    additionalProperties=false、pattern、minLength/maxLength、minimum/maximum、items、maxItems、oneOf、not。"""
 
     def __init__(self, path=None):
         path = path or default_openapi_path()
@@ -104,7 +104,9 @@ class Schema:
             matches = sum(1 for sub in s["oneOf"] if not self.errors(v, sub, where))
             if matches != 1:
                 out.append("%s: 需要恰好匹配 oneOf 中的一项（匹配了 %d 项）" % (where, matches))
-            return
+                return
+        if "not" in s and not self.errors(v, s["not"], where):
+            out.append("%s: 不能同时满足 %s" % (where, json.dumps(s["not"], ensure_ascii=False)))
         if "type" in s:
             types = s["type"] if isinstance(s["type"], list) else [s["type"]]
             if not any(_is_type(v, t) for t in types):
@@ -136,6 +138,8 @@ class Schema:
             for key, sub in props.items():
                 if key in v:
                     self._check(v[key], sub, "%s.%s" % (where, key), out)
+        if isinstance(v, list) and "maxItems" in s and len(v) > s["maxItems"]:
+            out.append("%s: 最多 %d 项" % (where, s["maxItems"]))
         if isinstance(v, list) and "items" in s:
             for i, item in enumerate(v):
                 self._check(item, s["items"], "%s[%d]" % (where, i), out)

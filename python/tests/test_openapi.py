@@ -51,6 +51,7 @@ class OpenApiDocument(unittest.TestCase):
     def test_examples_validate(self):
         mapping = {
             "job-request.json": "JobRequest",
+            "job-request-http.json": "JobRequest",
             "capabilities-worker.json": "Capabilities",
             "job-succeeded.json": "Job",
             "job-failed.json": "Job",
@@ -81,6 +82,39 @@ class OpenApiDocument(unittest.TestCase):
         one_of = {"oneOf": [{"type": "null"}, {"type": "string"}]}
         self.assertFalse(s.errors(None, one_of))
         self.assertTrue(s.errors(1, one_of))
+
+    def test_source_is_path_xor_uri(self):
+        with open(os.path.join(EXAMPLES, "job-request-http.json"), encoding="utf-8") as f:
+            req = json.load(f)
+        self.assertEqual(self.schema.validate(req, "JobRequest"), [])
+        both = json.loads(json.dumps(req))
+        both["source"]["path"] = "/media/x.mkv"
+        self.assertTrue(self.schema.validate(both, "JobRequest"))
+        neither = json.loads(json.dumps(req))
+        del neither["source"]["uri"]
+        self.assertTrue(self.schema.validate(neither, "JobRequest"))
+        bad = json.loads(json.dumps(req))
+        bad["source"]["uri"] = "nfs://nas/volume2/x.mkv"
+        self.assertTrue(self.schema.validate(bad, "JobRequest"), "v1 只接受 file / http(s)")
+        # oneOf 不能吞掉同一对象里其它字段的校验
+        extra = json.loads(json.dumps(req))
+        extra["source"]["ffmpeg"] = "-re"
+        self.assertTrue(any("ffmpeg" in e for e in self.schema.validate(extra, "JobRequest")))
+
+    def test_output_directory_xor_upload(self):
+        with open(os.path.join(EXAMPLES, "job-request-http.json"), encoding="utf-8") as f:
+            req = json.load(f)
+        req["output"]["directory"] = "/media/out"
+        self.assertTrue(self.schema.validate(req, "JobRequest"))
+        del req["output"]["directory"]
+        req["output"]["upload"]["url"] = "http://h/files/v1/x/out"   # 必须以 / 结尾
+        self.assertTrue(self.schema.validate(req, "JobRequest"))
+
+    def test_validator_not_and_max_items(self):
+        s = self.schema
+        self.assertTrue(s.errors({"a": 1, "b": 2}, {"type": "object", "not": {"required": ["a", "b"]}}))
+        self.assertFalse(s.errors({"a": 1}, {"type": "object", "not": {"required": ["a", "b"]}}))
+        self.assertTrue(s.errors([1, 2, 3], {"type": "array", "maxItems": 2}))
 
     def test_basename_cannot_contain_slash(self):
         with open(os.path.join(EXAMPLES, "job-request.json"), encoding="utf-8") as f:
