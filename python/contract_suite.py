@@ -144,6 +144,20 @@ class ContractSuite:
             status, body = self.client().call("POST", "/v1/jobs", req)
             self.assertError(status, body, 400, "bad_request")
 
+    def test_rejects_ambiguous_storage(self):
+        # 原片 path 和 uri 只能给一个；输出 directory 和 upload 只能给一个
+        r = self.make_request(self.new_id())
+        r["source"]["uri"] = "https://files.example/files/v1/abcdefabcdefabcdef/source"
+        if "path" not in r["source"]:
+            r["source"]["path"] = "/media/x.mkv"
+        status, body = self.client().call("POST", "/v1/jobs", r)
+        self.assertError(status, body, 400, "bad_request")
+        r = self.make_request(self.new_id())
+        r["output"]["directory"] = "/media/out"
+        r["output"]["upload"] = {"url": "https://files.example/files/v1/abcdefabcdefabcdef/out/"}
+        status, body = self.client().call("POST", "/v1/jobs", r)
+        self.assertError(status, body, 400, "bad_request")
+
     def test_rejects_malformed_json(self):
         status, body = _raw(self.base_url, "POST", "/v1/jobs", b"{not json", self.token)
         self.assertError(status, body, 400, "bad_request")
