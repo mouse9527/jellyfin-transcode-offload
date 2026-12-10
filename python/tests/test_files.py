@@ -1,5 +1,6 @@
 """存储协议：HTTP 源（Range）、上传（大小 + SHA-256、不覆盖、文件名白名单）、授权收回。"""
 
+import errno
 import hashlib
 import os
 import shutil
@@ -9,6 +10,48 @@ import urllib.error
 import urllib.request
 
 import tow_files
+
+
+def _raise(err):
+    def f(*_a):
+        raise OSError(err, os.strerror(err))
+    return f
+
+
+class Place(unittest.TestCase):
+    """发布：只用硬链接，目标已存在时不覆盖；不支持硬链接就失败，不退回 rename。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="tow-place-")
+        self.tmp = os.path.join(self.dir, ".x.upload")
+        self.final = os.path.join(self.dir, "x.mp4")
+        with open(self.tmp, "w") as f:
+            f.write("new")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_places_and_removes_tmp(self):
+        self.assertTrue(tow_files._place_no_overwrite(self.tmp, self.final))
+        self.assertEqual(os.listdir(self.dir), ["x.mp4"])
+
+    def test_target_appeared_meanwhile_is_kept(self):
+        with open(self.final, "w") as f:
+            f.write("someone else")
+        self.assertFalse(tow_files._place_no_overwrite(self.tmp, self.final))
+        with open(self.final) as f:
+            self.assertEqual(f.read(), "someone else")
+
+    def test_no_hardlink_raises(self):
+        for err in (errno.EPERM, errno.EXDEV, errno.EOPNOTSUPP):
+            with self.assertRaises(tow_files.NoExclusivePublish):
+                tow_files._place_no_overwrite(self.tmp, self.final, link=_raise(err))
+            self.assertFalse(os.path.exists(self.final))
+
+    def test_other_errors_propagate(self):
+        with self.assertRaises(OSError) as cm:
+            tow_files._place_no_overwrite(self.tmp, self.final, link=_raise(errno.EIO))
+        self.assertNotIsInstance(cm.exception, tow_files.NoExclusivePublish)
 
 
 class AllowedNames(unittest.TestCase):
@@ -164,6 +207,57 @@ class Server(unittest.TestCase):
         with self.assertRaises(tow_files.TransferError) as cm:
             tow_files.upload(url, self._local("x.mp4", 10))
         self.assertFalse(cm.exception.retryable)
+
+    def test_revoked_during_upload_is_not_published(self):
+        # 长上传只在开始时查过授权；传到一半任务被取消（授权收回）→ 只删临时文件，不发布、不登记
+        name = self.basename + ".mp4"
+        url = tow_files.join(self.base + "out/", name)
+        local = self._local("x.mp4", 3 * 1024 * 1024)
+
+        def revoke_once(sent, _total):
+            self.grants.clear()
+
+        with self.assertRaises(tow_files.TransferError) as cm:
+            tow_files.upload(url, local, progress=revoke_once)
+        self.assertEqual((cm.exception.code, cm.exception.retryable), ("upload_failed", False))
+        self.assertEqual(os.listdir(self.out), [], "不发布、不留临时文件")
+        self.assertEqual(self.commits, [])
+
+    def test_publish_guard_is_used(self):
+        calls = []
+
+        class Revoked:
+            def __init__(self, token):
+                calls.append(token)
+
+            def __enter__(self):
+                raise tow_files.GrantRevoked()
+
+            def __exit__(self, *a):
+                return False
+
+        self.srv.publish_guard = Revoked
+        with self.assertRaises(tow_files.TransferError):
+            tow_files.upload(tow_files.join(self.base + "out/", self.basename + ".mp4"), self._local("x.mp4", 10))
+        self.assertEqual(calls, [self.token])
+        self.assertEqual(os.listdir(self.out), [])
+        self.assertEqual(self.commits, [])
+
+    def test_no_hardlink_support_fails_instead_of_rename(self):
+        orig = tow_files._place_no_overwrite
+
+        def no_link(tmp, final):
+            return orig(tmp, final, link=_raise(errno.EPERM))
+
+        tow_files._place_no_overwrite = no_link
+        try:
+            with self.assertRaises(tow_files.TransferError) as cm:
+                tow_files.upload(tow_files.join(self.base + "out/", self.basename + ".mp4"), self._local("x.mp4", 10))
+        finally:
+            tow_files._place_no_overwrite = orig
+        self.assertEqual((cm.exception.code, cm.exception.retryable), ("upload_failed", False))
+        self.assertEqual(os.listdir(self.out), [])
+        self.assertEqual(self.commits, [])
 
     def test_upload_requires_space(self):
         self.srv.space_margin = 1 << 60
