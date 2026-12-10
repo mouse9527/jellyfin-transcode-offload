@@ -1,0 +1,47 @@
+{
+  "id": "jf-3f2a9c41d07be815-1.d1",
+  "source": {
+    "uri": "http://192.168.10.12:30881/files/v1/9f3c1e0b5a7d4c2e8f6a1b3c5d7e9f01a2b4c6d8e0f1a3b5/source",
+    "name": "流浪地球2 (2023) - 2160p HEVC DV.mkv",
+    "size_bytes": 37865210942,
+    "external_subtitles": [
+      {
+        "name": "流浪地球2 (2023) - 2160p HEVC DV.chi.srt",
+        "uri": "http://192.168.10.12:30881/files/v1/9f3c1e0b5a7d4c2e8f6a1b3c5d7e9f01a2b4c6d8e0f1a3b5/sub/0"
+      }
+    ]
+  },
+  "output": {
+    "basename": "流浪地球2 (2023) - 2160p HEVC HDR10",
+    "upload": {
+      "url": "http://192.168.10.12:30881/files/v1/9f3c1e0b5a7d4c2e8f6a1b3c5d7e9f01a2b4c6d8e0f1a3b5/out/"
+    }
+  },
+  "target": {
+    "container": "mp4",
+    "video": {
+      "codec": "hevc",
+      "profile": "main10",
+      "level": "5.1",
+      "max_width": 3840,
+      "max_height": 2160,
+      "dynamic_range": "hdr10",
+      "rate_control": "cbr",
+      "bitrate_kbps": 35000
+    },
+    "audio": {
+      "codec": "aac",
+      "channels": 6,
+      "bitrate_kbps": 384,
+      "languages": [
+        "chi",
+        "zho",
+        "eng"
+      ]
+    },
+    "subtitles": {
+      "mode": "sidecar_text"
+    }
+  },
+  "priority": 10
+}
