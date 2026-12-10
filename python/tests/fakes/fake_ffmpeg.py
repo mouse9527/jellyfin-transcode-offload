@@ -1,6 +1,6 @@
 """假 ffmpeg：fake_ffmpeg.py <ctl.json> <ffmpeg 参数...>
 
-读输入文件里的假 ffprobe JSON，按参数（-profile:v、-level:v、-vf scale、-ac、-f）写出假成品，
+读输入文件（或 http URL）里的假 ffprobe JSON，按参数（-profile:v、-level:v、-vf scale、-ac、-f）写出假成品，
 -progress pipe:1 的进度打到 stdout。ctl.json 控制：seconds（总时长）、exit（退出码）、
 level_override（成品 level 整数）、duration_delta（成品时长偏差）、slow_seconds（输入路径含 slow 时）。
 每次调用把参数追加到 ctl.json 同目录的 ffmpeg_calls.jsonl。
@@ -12,6 +12,20 @@ import time
 
 ctl_path = sys.argv[1]
 args = sys.argv[2:]
+if "-version" in args:
+    print("ffmpeg version 9.1-fake Copyright (c) 2000-2026 the FFmpeg developers")
+    sys.exit(0)
+if "-encoders" in args:
+    try:
+        with open(ctl_path, encoding="utf-8") as f:
+            _ctl = json.load(f)
+    except (OSError, ValueError):
+        _ctl = {}
+    print("Encoders:\n V..... = Video\n ------")
+    if not _ctl.get("no_mediacodec"):
+        print(" V....D hevc_mediacodec       MediaCodec HEVC encoder (codec hevc)")
+    print(" A....D aac                  AAC (Advanced Audio Coding)")
+    sys.exit(0)
 try:
     with open(ctl_path, encoding="utf-8") as f:
         ctl = json.load(f)
@@ -26,8 +40,14 @@ def arg(name, default=None):
 
 
 src = arg("-i")
-with open(src, "rb") as f:
-    src_probe = json.loads(f.read()[len(b"FAKEPROBE:"):].decode("utf-8"))
+if src.startswith("http://") or src.startswith("https://"):
+    import urllib.request
+    with urllib.request.urlopen(src, timeout=10) as r:
+        raw = r.read()
+else:
+    with open(src, "rb") as f:
+        raw = f.read()
+src_probe = json.loads(raw[len(b"FAKEPROBE:"):].decode("utf-8"))
 v = next(s for s in src_probe["streams"] if s["codec_type"] == "video")
 duration = float(src_probe["format"]["duration"])
 
@@ -40,7 +60,8 @@ while i < len(args):
     else:
         i += 1
 
-total = float(ctl.get("slow_seconds", 30)) if "slow" in src else float(ctl.get("seconds", 0.3))
+slow = "slow" in src or any("slow" in path for _, path in outputs)
+total = float(ctl.get("slow_seconds", 30)) if slow else float(ctl.get("seconds", 0.3))
 steps = max(1, int(total / 0.05))
 for n in range(steps):
     t = duration * (n + 1) / steps

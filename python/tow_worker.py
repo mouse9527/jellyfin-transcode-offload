@@ -1,11 +1,19 @@
 """手机 worker：在 Termux 里实现转码服务接口 v1（只用 Python 标准库）。
 
-一台手机同时只跑 1 个任务。收到声明式目标规格后自己生成 ffmpeg 命令（hevc_mediacodec，M-707 实测的参数），
+一台手机同时只跑 1 个任务。收到声明式目标规格后自己生成 ffmpeg 命令（hevc_mediacodec，M-707 / M-728 实测的参数），
 写 `<basename>.mp4.part`，本地 ffprobe 校验通过后改名为 `<basename>.mp4`。
 
+存储后端（可替换，capabilities.storage 里声明）：
+- path：原片和成品都是本地路径（allowed_roots 内），给将来能挂载 NAS 的机器用；
+- http：原片从调度服务的 HTTP 源读（ffmpeg 直接读 URL，支持 Range），成品写在本机 staging_dir，
+  校验通过后按存储协议（tow_files）上传，由调度服务写进 NAS。小米 14 内核没有 NFS/SMB 客户端（M-728），走这个。
+
 运行期保护（都在配置里，见 worker.example.json）：
-- 亮屏保活：任务期间执行 keep_awake 的命令（M-707 实测：息屏后编码会停住，只有屏幕常亮能稳定在约 1.7×）；
-- 温度：任一传感器到 stop_c（默认 95°C）或 Thermal Status 和开跑时不同，立即停；开跑前要低于 start_max_c；
+- 保活钩子：任务期间执行 keep_awake 的命令（M-707 实测：息屏后编码会停住）；具体用什么命令部署前另批，默认不执行；
+- CPU 限制：cpu.threads（ffmpeg 解码线程）、cpu.nice、cpu.affinity（taskset 绑核），都可配置；
+- 温控（以电池温度为主，同时看 CPU 温度和 Thermal Status）：超过 reduce 档降速（按占空比暂停 / 继续 ffmpeg），
+  超过 pause 档暂停，降到 resume 以下自动继续；暂停超过 max_pause_s 或到硬上限（CPU stop_c、Thermal Status ≥ status_stop）
+  就停止任务（thermal，可重试，调度服务重新排队）。设备状态（温度、电量、充电）在 capabilities.device 和进度里报；
 - 和 mobile-mcp 互斥：mutex.check_cmd 有输出就不接任务；跑的过程中出现就停（preempted，可重试）；
 - 手动暂停：state_dir 下有 `paused` 文件就不接新任务。
 
@@ -26,7 +34,10 @@ import sys
 import threading
 import time
 
+from urllib.parse import unquote, urlsplit
+
 import tow_api
+import tow_files
 
 # ---------------------------------------------------------------- 配置
 
@@ -72,6 +83,26 @@ DEFAULT_CONFIG = {
         "start_max_c": 75.0,
         "poll_s": 10.0,
     },
+    # 电池：read_cmd 的输出可以是 termux-battery-status 的 JSON 或 dumpsys battery 的文本；
+    # 没配 read_cmd 时读 sysfs_dir（temp 是 0.1°C、capacity、status）
+    "battery": {"read_cmd": None, "sysfs_dir": "/sys/class/power_supply/battery", "required": True},
+    # 温控档位（°C）。Owner 2026-12-10：温控以电池温度为准；电池长时间高于 45°C 会停充（M-707 实测 47.8°C 停充）
+    "throttle": {
+        "battery_reduce_c": 40.0, "battery_pause_c": 43.0, "battery_resume_c": 38.5,
+        "cpu_reduce_c": 75.0, "cpu_pause_c": 85.0, "cpu_resume_c": 70.0,
+        "status_reduce": 1, "status_pause": 2, "status_stop": 4,
+        "reduce_duty": 0.5, "duty_period_s": 10.0,
+        "max_pause_s": 1800.0,
+    },
+    "cpu": {"threads": 0, "nice": 10, "affinity": None, "nice_cmd": ["nice", "-n"], "taskset_cmd": ["taskset", "-c"]},
+    "storage": {
+        "http": False,
+        "staging_dir": "~/.local/state/tow/staging",
+        "upload_retries": 3,
+        "upload_timeout_s": 120.0,
+        "http_input_args": ["-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "30"],
+    },
+    "encoder_check": True,
     "mutex": {"check_cmd": None, "poll_s": 15.0, "name": "mobile_mcp_active"},
     "keep_awake": {"start_cmds": [], "loop_cmds": [], "loop_s": 15.0, "stop_cmds": []},
     "space_margin_bytes": 2 * 1024 ** 3,
@@ -96,6 +127,7 @@ def load_config(path):
     with open(os.path.expanduser(path), encoding="utf-8") as f:
         cfg = merge(DEFAULT_CONFIG, json.load(f))
     cfg["state_dir"] = os.path.expanduser(cfg["state_dir"])
+    cfg["storage"]["staging_dir"] = os.path.expanduser(cfg["storage"]["staging_dir"])
     if isinstance(cfg["ffmpeg"], str):
         cfg["ffmpeg"] = [cfg["ffmpeg"]]
     if isinstance(cfg["ffprobe"], str):
@@ -158,6 +190,150 @@ def read_thermal_status(tcfg):
         return None
     m = re.search(r"Thermal Status:\s*(\d+)", out)
     return int(m.group(1)) if m else None
+
+
+def parse_battery(text):
+    """termux-battery-status 的 JSON 或 dumpsys battery 的文本 -> {"temp_c", "level", "charging"}（读不到的为 None）。"""
+    out = {"temp_c": None, "level": None, "charging": None}
+    text = text or ""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        d = None
+    if isinstance(d, dict):
+        t = d.get("temperature")
+        out["temp_c"] = float(t) if isinstance(t, (int, float)) else None
+        lvl = d.get("percentage")
+        out["level"] = int(lvl) if isinstance(lvl, (int, float)) else None
+        st = str(d.get("status") or "").upper()
+        out["charging"] = st in ("CHARGING", "FULL") if st else None
+        return out
+    m = re.search(r"^\s*temperature:\s*(-?\d+)", text, re.M)
+    if m:
+        out["temp_c"] = int(m.group(1)) / 10.0          # dumpsys 是 0.1°C
+    m = re.search(r"^\s*level:\s*(\d+)", text, re.M)
+    if m:
+        out["level"] = int(m.group(1))
+    m = re.search(r"^\s*status:\s*(\d+)", text, re.M)
+    if m:
+        out["charging"] = int(m.group(1)) in (2, 5)       # BatteryManager: 2 充电中、5 已充满；4 = 插着但没在充（例如过热停充）
+    return out
+
+
+def read_battery(bcfg):
+    if bcfg.get("read_cmd"):
+        rc, out = run_cmd(bcfg["read_cmd"])
+        return parse_battery(out) if rc == 0 else {"temp_c": None, "level": None, "charging": None}
+    res = {"temp_c": None, "level": None, "charging": None}
+    d = bcfg.get("sysfs_dir")
+    if not d:
+        return res
+
+    def rd(name):
+        try:
+            with open(os.path.join(d, name), encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return None
+    t, c, st = rd("temp"), rd("capacity"), rd("status")
+    try:
+        res["temp_c"] = int(t) / 10.0 if t is not None else None
+    except ValueError:
+        pass
+    try:
+        res["level"] = int(c) if c is not None else None
+    except ValueError:
+        pass
+    if st:
+        res["charging"] = st.lower() in ("charging", "full")
+    return res
+
+
+THROTTLE_LEVELS = ("none", "reduced", "paused")
+
+
+def decide_throttle(prev, readings, t, stop_c):
+    """温控档位（纯函数）。readings: battery_temp_c / cpu_temp_c / thermal_status（可为 None）。
+    返回 (档位, 原因)，档位是 none / reduced / paused / stop。暂停后降到 resume 以下先回到降速档，再按滞回回到不限。"""
+    b, c, st = readings.get("battery_temp_c"), readings.get("cpu_temp_c"), readings.get("thermal_status")
+
+    def ge(v, k):
+        return v is not None and v >= float(t[k])
+
+    if c is not None and c >= float(stop_c):
+        return "stop", "CPU %.1f°C 到硬上限 %.0f°C" % (c, float(stop_c))
+    if st is not None and st >= int(t["status_stop"]):
+        return "stop", "Thermal Status %d 到硬上限 %d" % (st, int(t["status_stop"]))
+    hot = []
+    if ge(b, "battery_pause_c"):
+        hot.append("电池 %.1f°C" % b)
+    if ge(c, "cpu_pause_c"):
+        hot.append("CPU %.1f°C" % c)
+    if st is not None and st >= int(t["status_pause"]):
+        hot.append("Thermal Status %d" % st)
+    if hot:
+        return "paused", "、".join(hot) + " 到暂停档"
+    cool = (b is None or b <= float(t["battery_resume_c"])) and (c is None or c <= float(t["cpu_resume_c"])) \
+        and (st is None or st < int(t["status_reduce"]))
+    if prev == "paused" and not cool:
+        return "paused", "等降温"
+    warm = []
+    if ge(b, "battery_reduce_c"):
+        warm.append("电池 %.1f°C" % b)
+    if ge(c, "cpu_reduce_c"):
+        warm.append("CPU %.1f°C" % c)
+    if st is not None and st >= int(t["status_reduce"]):
+        warm.append("Thermal Status %d" % st)
+    if warm:
+        return "reduced", "、".join(warm) + " 到降速档"
+    if prev in ("paused", "reduced") and not cool:
+        return "reduced", "降温中（滞回）"
+    if prev == "paused":
+        return "reduced", "降温后继续（先降速）"
+    return "none", ""
+
+
+def duty_should_run(level, elapsed, duty, period):
+    """降速档按占空比跑：每个周期前 duty 比例的时间跑，其余时间暂停。"""
+    if level == "none":
+        return True
+    if level == "paused":
+        return False
+    period = max(0.2, float(period))
+    return (elapsed % period) < max(0.05, min(1.0, float(duty))) * period
+
+
+def launch_prefix(cpu, which=shutil.which):
+    """nice / taskset 包装（命令找不到就跳过并在第二个返回值里说明）。"""
+    prefix, missing = [], []
+    if cpu.get("nice"):
+        cmd = list(cpu.get("nice_cmd") or [])
+        if cmd and which(cmd[0]):
+            prefix += cmd + [str(int(cpu["nice"]))]
+        else:
+            missing.append("nice")
+    if cpu.get("affinity"):
+        cmd = list(cpu.get("taskset_cmd") or [])
+        if cmd and which(cmd[0]):
+            prefix += cmd + [str(cpu["affinity"])]
+        else:
+            missing.append("taskset")
+    return prefix, missing
+
+
+def parse_ffmpeg_version(text):
+    m = re.search(r"ffmpeg version (\S+)", text or "")
+    return m.group(1) if m else None
+
+
+def resolve_source(src):
+    """JobRequest.source -> ("path", 本地路径) 或 ("http", URL)。"""
+    if src.get("path"):
+        return "path", src["path"]
+    uri = src["uri"]
+    if uri.startswith("file://"):
+        return "path", unquote(urlsplit(uri).path)
+    return "http", uri
 
 
 def mutex_active(mcfg):
@@ -395,15 +571,18 @@ def scaled_size(width, height, max_w, max_h):
     return int(width * r) // 2 * 2, int(height * r) // 2 * 2
 
 
-def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs):
+def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs, input_args=()):
     streams = probe.get("streams") or []
     v = main_video(streams)
     a = select_audio(streams, target["audio"].get("languages"))
     vt, at = target["video"], target["audio"]
     enc = cfg["encoders"][vt["codec"]]
     args = list(cfg["ffmpeg"]) + ["-hide_banner", "-nostdin", "-y", "-loglevel", "error",
-                                   "-progress", "pipe:1", "-nostats", "-i", source_path,
-                                   "-map", "0:%d" % v["index"]]
+                                   "-progress", "pipe:1", "-nostats"]
+    threads = int((cfg.get("cpu") or {}).get("threads") or 0)
+    if threads > 0:
+        args += ["-threads", str(threads), "-filter_threads", str(threads)]
+    args += list(input_args) + ["-i", source_path, "-map", "0:%d" % v["index"]]
     if a is not None:
         args += ["-map", "0:%d" % a["index"]]
     args += ["-map_chapters", "-1"]
@@ -504,10 +683,14 @@ class Worker:
         os.makedirs(cfg["state_dir"], exist_ok=True)
         self.state_file = os.path.join(cfg["state_dir"], "jobs.json")
         self.jobs = {}
-        self.parts = {}            # job_id -> 本任务创建的 .part 路径（重启后清理用）
+        self.parts = {}            # job_id -> 本任务创建的 .part / staging 目录（重启后清理用）
         self.cancel_flags = {}
         self.current = None
         self.stopping = False
+        self.throttle = "none"
+        self.device = {"battery_temp_c": None, "battery_level": None, "charging": None, "cpu_temp_c": None,
+                       "thermal_status": None, "throttle": "none", "updated_at": None}
+        self._tools = None
         self._health_cache = (0.0, None)
         self._load()
 
@@ -548,17 +731,73 @@ class Worker:
     def _remove_parts(self, job_id):
         for p in self.parts.pop(job_id, []):
             try:
-                os.remove(p)
+                if os.path.isdir(p):
+                    shutil.rmtree(p)
+                else:
+                    os.remove(p)
             except FileNotFoundError:
                 pass
             except OSError as e:
                 tow_api.log("删不掉 %s：%r" % (p, e))
 
-    # ---------------------------------------------------------- 健康
+    # ---------------------------------------------------------- 工具、存储、设备
 
-    def _ffmpeg_present(self):
+    def tools(self):
+        """(ffmpeg 版本, 缺的编码器列表, 问题)；启动后第一次用时探测，之后缓存。"""
+        with self.lock:
+            if self._tools is not None:
+                return self._tools
         exe = self.cfg["ffmpeg"][0]
-        return bool(shutil.which(exe)) or os.path.exists(exe)
+        if not (shutil.which(exe) or os.path.exists(exe)):
+            info = (None, [], "ffmpeg_missing")
+        else:
+            rc, out = run_cmd(list(self.cfg["ffmpeg"]) + ["-hide_banner", "-version"], timeout=20)
+            version = parse_ffmpeg_version(out) if rc == 0 else None
+            missing, problem = [], None
+            if self.cfg.get("encoder_check"):
+                rc2, enc_out = run_cmd(list(self.cfg["ffmpeg"]) + ["-hide_banner", "-encoders"], timeout=20)
+                if rc2 != 0:
+                    problem = "ffmpeg_broken"
+                else:
+                    names = set(re.findall(r"^\s*[VAS][\w.]{5}\s+(\S+)", enc_out, re.M))
+                    missing = sorted({e["encoder"] for e in self.cfg["encoders"].values()} - names)
+            info = (version, missing, problem)
+        with self.lock:
+            self._tools = info
+        return info
+
+    def storage_support(self):
+        st = self.cfg["storage"]
+        src, out = [], []
+        if self.cfg["allowed_roots"]:
+            src.append("path")
+            out.append("path")
+        if st.get("http"):
+            src.append("http")
+            out.append("upload")
+        return {"source": src, "output": out}
+
+    def read_device(self):
+        """读一次电池、CPU 温度和 Thermal Status，更新 self.device，返回温控用的读数。"""
+        bat = read_battery(self.cfg["battery"])
+        readings = {
+            "battery_temp_c": bat["temp_c"],
+            "cpu_temp_c": read_max_temp_c(self.cfg["thermal"]),
+            "thermal_status": read_thermal_status(self.cfg["thermal"]),
+        }
+        with self.lock:
+            self.device = {
+                "battery_temp_c": readings["battery_temp_c"],
+                "battery_level": bat["level"],
+                "charging": bat["charging"],
+                "cpu_temp_c": None if readings["cpu_temp_c"] is None else round(readings["cpu_temp_c"], 1),
+                "thermal_status": readings["thermal_status"],
+                "throttle": self.throttle,
+                "updated_at": tow_api.utc_now(),
+            }
+        return readings
+
+    # ---------------------------------------------------------- 健康
 
     def health(self, force=False):
         """返回 (healthy, accepting, reasons)。读温度、跑 dumpsys 都有代价，缓存 health_cache_s 秒。"""
@@ -570,27 +809,49 @@ class Worker:
         else:
             reasons = []
             healthy = True
-            if not self._ffmpeg_present():
+            _version, missing, problem = self.tools()
+            if problem:
                 healthy = False
-                reasons.append("ffmpeg_missing")
+                reasons.append(problem)
+            for e in missing:
+                healthy = False
+                reasons.append("encoder_missing:%s" % e)
             for root in self.cfg["allowed_roots"]:
                 try:
                     os.listdir(root)
                 except OSError:
                     healthy = False
                     reasons.append("root_unavailable:%s" % root)
-            if not self.cfg["allowed_roots"]:
+            st = self.cfg["storage"]
+            if st.get("http"):
+                try:
+                    os.makedirs(st["staging_dir"], exist_ok=True)
+                    if not os.access(st["staging_dir"], os.W_OK):
+                        raise OSError("not writable")
+                except OSError:
+                    healthy = False
+                    reasons.append("staging_unavailable")
+            if not self.cfg["allowed_roots"] and not st.get("http"):
                 healthy = False
-                reasons.append("no_allowed_roots")
+                reasons.append("no_storage")
+            readings = self.read_device()
+            if readings["battery_temp_c"] is None and self.cfg["battery"].get("required"):
+                healthy = False
+                reasons.append("battery_unreadable")
             accepting = healthy
             if os.path.exists(os.path.join(self.cfg["state_dir"], "paused")):
                 accepting = False
                 reasons.append("paused")
-            temp = read_max_temp_c(self.cfg["thermal"])
+            th = self.cfg["throttle"]
+            b = readings["battery_temp_c"]
+            if b is not None and b >= float(th["battery_reduce_c"]):
+                accepting = False
+                reasons.append("battery:%.0fC" % b)
+            temp = readings["cpu_temp_c"]
             if temp is not None and temp >= float(self.cfg["thermal"]["start_max_c"]):
                 accepting = False
                 reasons.append("thermal:%.0fC" % temp)
-            status = read_thermal_status(self.cfg["thermal"])
+            status = readings["thermal_status"]
             if status not in (None, 0):
                 accepting = False
                 reasons.append("thermal_status:%d" % status)
@@ -621,6 +882,7 @@ class Worker:
         with self.lock:
             running = 1 if self.current else 0
             queued = self._queued_count()
+            device = dict(self.device, throttle=self.throttle)
         caps.update({
             "api_version": tow_api.API_VERSION,
             "implementation": "tow-worker",
@@ -631,8 +893,35 @@ class Worker:
             "max_concurrency": 1,
             "running": running,
             "queued": queued,
+            "storage": self.storage_support(),
+            "ffmpeg_version": self.tools()[0],
+            "device": device,
         })
         return caps
+
+    def _check_storage(self, request):
+        """按存储方式检查请求；不合规抛 ApiError。"""
+        support = self.storage_support()
+        kind, src = resolve_source(request["source"])
+        out = request["output"]
+        if kind == "path":
+            if "path" not in support["source"]:
+                raise tow_api.ApiError(422, "unsupported_target", "这台 worker 不能读本地路径（没有 allowed_roots），要用 HTTP 源")
+            if not within_roots(src, self.cfg["allowed_roots"]):
+                raise tow_api.ApiError(400, "path_not_allowed", "路径不在允许的目录内：%s" % src)
+        elif "http" not in support["source"]:
+            raise tow_api.ApiError(422, "unsupported_target", "这台 worker 没开 HTTP 源（storage.http）")
+        if out.get("upload"):
+            if "upload" not in support["output"]:
+                raise tow_api.ApiError(422, "unsupported_target", "这台 worker 没开上传（storage.http）")
+            return
+        if "path" not in support["output"]:
+            raise tow_api.ApiError(422, "unsupported_target", "这台 worker 不能直接写目录，要给 output.upload")
+        out_dir = out.get("directory") or (posixpath.dirname(src) if kind == "path" else None)
+        if out_dir is None:
+            raise tow_api.ApiError(400, "bad_request", "HTTP 源要配 output.upload 或 output.directory")
+        if not within_roots(out_dir, self.cfg["allowed_roots"]):
+            raise tow_api.ApiError(400, "path_not_allowed", "路径不在允许的目录内：%s" % out_dir)
 
     def submit(self, request):
         with self.lock:
@@ -646,10 +935,7 @@ class Worker:
             raise tow_api.ApiError(422, "unsupported_target", reason)
         if request["target"]["video"]["codec"] not in self.cfg["encoders"]:
             raise tow_api.ApiError(422, "unsupported_target", "没有配置 %s 编码器" % request["target"]["video"]["codec"])
-        out_dir = request["output"].get("directory") or posixpath.dirname(request["source"]["path"])
-        for p in (request["source"]["path"], out_dir):
-            if not within_roots(p, self.cfg["allowed_roots"]):
-                raise tow_api.ApiError(400, "path_not_allowed", "路径不在允许的目录内：%s" % p)
+        self._check_storage(request)
         healthy, accepting, reasons = self.health()
         if not accepting:
             raise tow_api.ApiError(503, "busy" if healthy else "unhealthy", "现在不接任务：%s" % ", ".join(reasons), True)
@@ -735,6 +1021,7 @@ class Worker:
             finally:
                 with self.lock:
                     self.current = None
+                    self.throttle = "none"
                     self.cancel_flags.pop(job["id"], None)
                     self._health_cache = (0.0, None)
 
@@ -763,89 +1050,198 @@ class Worker:
         except json.JSONDecodeError:
             return None
 
+    def _set_phase(self, job, state, phase, **extra):
+        with self.lock:
+            job["state"] = state
+            job["progress"]["phase"] = phase
+            job["progress"].update(extra)
+            job["updated_at"] = tow_api.utc_now()
+            self._save()
+
     def _run(self, job):
         req = job["request"]
         target = req["target"]
-        src = req["source"]["path"]
-        out_dir = req["output"].get("directory") or posixpath.dirname(src)
         basename = req["output"]["basename"]
-        final = posixpath.join(out_dir, basename + ".mp4")
-        part = final + ".part"
+        kind, src = resolve_source(req["source"])
+        upload = (req["output"].get("upload") or {}).get("url")
 
-        if not os.path.isfile(src):
-            raise JobFailure("source_missing", "原片不存在：%s" % src)
-        size = os.path.getsize(src)
+        # ---- 原片
+        if kind == "path":
+            if not os.path.isfile(src):
+                raise JobFailure("source_missing", "原片不存在：%s" % src)
+            size = os.path.getsize(src)
+            listing_path, listdir, fetch = src, os.listdir, None
+        else:
+            try:
+                size = tow_files.head_size(src)
+            except tow_files.TransferError as e:
+                raise JobFailure(e.code, e.message, e.retryable)
+            subs = {s["name"]: s["uri"] for s in req["source"].get("external_subtitles") or []}
+            listing_path = posixpath.join("/source", req["source"].get("name") or "source")
+            listdir = lambda _d: sorted(subs)  # noqa: E731 —— HTTP 源列不了目录，用调用方给的外挂字幕清单
+            fetch = subs
         if req["source"].get("size_bytes") is not None and int(req["source"]["size_bytes"]) != size:
             raise JobFailure("source_changed", "原片大小 %d，提交时是 %d" % (size, req["source"]["size_bytes"]))
-        if not os.path.isdir(out_dir):
-            raise JobFailure("path_not_allowed", "输出目录不存在：%s" % out_dir)
-        if os.path.exists(final):
+
+        # ---- 成品位置
+        if upload:
+            work_dir = os.path.join(self.cfg["storage"]["staging_dir"], job["id"])
+            if os.path.exists(work_dir):
+                shutil.rmtree(work_dir)
+            os.makedirs(work_dir)
+            self._track_part(job["id"], work_dir)
+            st = self._probe_upload(upload, basename + ".mp4")
+            if st == "exists":
+                raise JobFailure("output_exists", "成品已存在（存储端）：%s.mp4" % basename)
+        else:
+            work_dir = req["output"].get("directory") or posixpath.dirname(src)
+            if not os.path.isdir(work_dir):
+                raise JobFailure("path_not_allowed", "输出目录不存在：%s" % work_dir)
+        final = posixpath.join(work_dir, basename + ".mp4")
+        part = final + ".part"
+        if not upload and os.path.exists(final):
             raise JobFailure("output_exists", "成品已存在：%s" % final)
         self._claim_part(job["id"], part)
 
         probe = self._probe(src)
         if probe is None:
-            raise JobFailure("unsupported_source", "ffprobe 读不了原片")
+            raise JobFailure("unsupported_source" if kind == "path" else "source_unreachable",
+                             "ffprobe 读不了原片", kind != "path")
         check_source(probe, target)
         duration = probe_duration(probe)
         need = estimate_bytes(target, duration) + int(self.cfg["space_margin_bytes"])
-        free = shutil.disk_usage(out_dir).free
+        free = shutil.disk_usage(work_dir).free
         if free < need:
-            raise JobFailure("no_space", "输出目录剩 %d 字节，估计要 %d" % (free, need), True)
+            raise JobFailure("no_space", "%s 剩 %d 字节，估计要 %d" % ("本机暂存目录" if upload else "输出目录", free, need), True)
 
-        embedded, external, skipped = plan_subtitles(probe, src, basename, out_dir, target["subtitles"])
+        embedded, external, skipped = plan_subtitles(probe, listing_path, basename, work_dir, target["subtitles"], listdir)
         for sub in embedded:
             self._track_part(job["id"], sub["path"] + ".part")
-        args = build_ffmpeg_args(self.cfg, src, probe, target, part, embedded)
+        input_args = self.cfg["storage"]["http_input_args"] if kind == "http" else ()
+        args = build_ffmpeg_args(self.cfg, src, probe, target, part, embedded, input_args)
 
         awake = KeepAwake(self.cfg["keep_awake"])
         awake.start()
         try:
             self._encode(job, args, duration)
+
+            # ---- 本地校验
+            self._set_phase(job, "verifying", "verifying")
+            self._check_cancel(job["id"])
+            out_probe = self._probe(part)
+            if out_probe is None:
+                raise JobFailure("verify_failed", "ffprobe 读不了成品", True)
+            summary = summarize(out_probe, os.path.getsize(part))
+            problems = verify_output(summary, target, duration, self.cfg["verify"])
+            if problems:
+                raise JobFailure("verify_failed", "; ".join(problems), True)
+
+            # ---- 外挂字幕（先放在成品旁边：path 方式就是最终位置，upload 方式是暂存目录）
+            sidecars = []
+            for sub in embedded:
+                sp = sub["path"] + ".part"
+                if not os.path.exists(sp) or os.path.getsize(sp) == 0:
+                    skipped.append({"codec": "embedded", "language": sub["language"], "reason": "unsupported_codec"})
+                    continue
+                if self._place(sp, sub["path"]):
+                    sidecars.append({"path": sub["path"], "language": sub["language"], "format": sub["format"], "origin": "embedded"})
+            for ext in external:
+                tmp = ext["path"] + ".part"
+                self._track_part(job["id"], tmp)
+                if fetch is None:
+                    shutil.copyfile(ext["src"], tmp)
+                else:
+                    try:
+                        tow_files.download(fetch[posixpath.basename(ext["src"])], tmp)
+                    except tow_files.TransferError as e:
+                        tow_api.log("外挂字幕下载失败，跳过：%s %s" % (posixpath.basename(ext["src"]), e.message))
+                        continue
+                if self._place(tmp, ext["path"]):
+                    sidecars.append({"path": ext["path"], "language": ext["language"], "format": ext["format"], "origin": "external"})
+
+            self._check_cancel(job["id"])
+            if upload:
+                os.replace(part, final)
+                result_path, sidecars = self._upload_outputs(job, upload, final, sidecars)
+                with self.lock:
+                    self.parts.pop(job["id"], None)
+                shutil.rmtree(work_dir, ignore_errors=True)
+            else:
+                with self.lock:
+                    if os.path.exists(final):
+                        raise JobFailure("output_exists", "成品在校验期间出现了：%s" % final)
+                    os.replace(part, final)
+                    self.parts.pop(job["id"], None)
+                result_path = final
+                summary["size_bytes"] = os.path.getsize(final)
         finally:
             awake.stop()
 
-        # 校验
         with self.lock:
-            job["state"] = "verifying"
-            job["updated_at"] = tow_api.utc_now()
-            self._save()
-        self._check_cancel(job["id"])
-        out_probe = self._probe(part)
-        if out_probe is None:
-            raise JobFailure("verify_failed", "ffprobe 读不了成品", True)
-        summary = summarize(out_probe, os.path.getsize(part))
-        problems = verify_output(summary, target, duration, self.cfg["verify"])
-        if problems:
-            raise JobFailure("verify_failed", "; ".join(problems), True)
-
-        sidecars = []
-        for sub in embedded:
-            sp = sub["path"] + ".part"
-            if not os.path.exists(sp) or os.path.getsize(sp) == 0:
-                skipped.append({"codec": "embedded", "language": sub["language"], "reason": "unsupported_codec"})
-                continue
-            if self._place(sp, sub["path"]):
-                sidecars.append({"path": sub["path"], "language": sub["language"], "format": sub["format"], "origin": "embedded"})
-        for ext in external:
-            tmp = ext["path"] + ".part"
-            self._track_part(job["id"], tmp)
-            shutil.copyfile(ext["src"], tmp)
-            if self._place(tmp, ext["path"]):
-                sidecars.append({"path": ext["path"], "language": ext["language"], "format": ext["format"], "origin": "external"})
-
-        self._check_cancel(job["id"])
-        with self.lock:
-            if os.path.exists(final):
-                raise JobFailure("output_exists", "成品在校验期间出现了：%s" % final)
-            os.replace(part, final)
-            self.parts.pop(job["id"], None)
-            summary["size_bytes"] = os.path.getsize(final)
             self._finish(job, "succeeded", None, {
-                "path": final, "size_bytes": summary["size_bytes"], "sidecars": sidecars,
+                "path": result_path, "size_bytes": summary["size_bytes"], "sidecars": sidecars,
                 "skipped_subtitles": skipped, "probe": summary,
             })
-        tow_api.log("任务 %s 完成：%s" % (job["id"], final))
+        tow_api.log("任务 %s 完成：%s" % (job["id"], result_path))
+
+    def _probe_upload(self, base, name):
+        try:
+            st = tow_files.probe_out(tow_files.join(base, name))
+        except tow_files.TransferError as e:
+            raise JobFailure(e.code, e.message, e.retryable)
+        if st == "unknown_grant":
+            raise JobFailure("upload_failed", "上传授权不存在或已收回", False)
+        if st == "bad_name":
+            raise JobFailure("upload_failed", "存储端不接受文件名：%s" % name, False)
+        return st
+
+    def _upload_outputs(self, job, base, final, sidecars):
+        """先传外挂字幕再传成品（成品出现在存储端就表示齐了）。返回 (成品路径, 存储端的字幕列表)。"""
+        files = [(s, s["path"]) for s in sidecars] + [(None, final)]
+        total = sum(os.path.getsize(p) for _, p in files) or 1
+        done_bytes = [0]
+        self._set_phase(job, "verifying", "uploading", upload_percent=0.0)
+
+        def check():
+            self._check_cancel(job["id"])
+
+        def progress(sent, _size, offset):
+            with self.lock:
+                job["progress"]["upload_percent"] = round(min(100.0, 100.0 * (offset + sent) / total), 1)
+                job["updated_at"] = tow_api.utc_now()
+
+        uploaded = []
+        result_path = None
+        for meta, path in files:
+            name = posixpath.basename(path)
+            sha = tow_files.sha256_file(path, check)
+            offset = done_bytes[0]
+            res = None
+            retries = int(self.cfg["storage"]["upload_retries"])
+            for attempt in range(retries + 1):
+                try:
+                    res = tow_files.upload(tow_files.join(base, name), path, sha256=sha,
+                                           timeout=float(self.cfg["storage"]["upload_timeout_s"]), check=check,
+                                           progress=lambda s, t, o=offset: progress(s, t, o))
+                    break
+                except tow_files.TransferError as e:
+                    if e.code == "output_exists" and meta is not None:
+                        tow_api.log("存储端已有 %s，不覆盖" % name)
+                        break
+                    if not e.retryable or attempt == retries:
+                        raise JobFailure(e.code, "%s：%s" % (name, e.message), e.retryable)
+                    tow_api.log("上传 %s 失败，第 %d 次重试：%s" % (name, attempt + 1, e.message))
+                    time.sleep(min(30, 2 ** attempt))
+            done_bytes[0] += os.path.getsize(path)
+            if res is None:
+                continue
+            if meta is None:
+                result_path = res["path"]
+            else:
+                uploaded.append(dict(meta, path=res["path"]))
+        with self.lock:
+            job["progress"]["upload_percent"] = 100.0
+        return result_path, uploaded
 
     def _place(self, tmp, final):
         """外挂字幕改名；同名文件已存在（例如人工放的 .zh.srt）就不覆盖。"""
@@ -870,9 +1266,11 @@ class Worker:
         self._track_part(job_id, part)
 
     def _encode(self, job, args, duration):
-        tcfg, mcfg = self.cfg["thermal"], self.cfg["mutex"]
-        baseline_status = read_thermal_status(tcfg)
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        tcfg, mcfg, th = self.cfg["thermal"], self.cfg["mutex"], self.cfg["throttle"]
+        prefix, missing = launch_prefix(self.cfg["cpu"])
+        if missing:
+            tow_api.log("CPU 限制命令找不到，跳过：%s" % ", ".join(missing))
+        proc = subprocess.Popen(prefix + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         progress = {"out_time_s": 0.0, "speed": None, "end": False}
         stderr_tail = []
 
@@ -890,9 +1288,41 @@ class Worker:
             t.start()
         next_thermal = next_mutex = 0.0
         stop_reason = None
+        level = "none"
+        level_since = time.time()
+        stopped = False
+        pause_started = None
+        paused_total = 0.0
         try:
             while proc.poll() is None:
                 now = time.time()
+                if now >= next_thermal:
+                    next_thermal = now + float(tcfg["poll_s"])
+                    new, why = decide_throttle(level, self.read_device(), th, tcfg["stop_c"])
+                    if new == "stop":
+                        stop_reason = JobFailure("thermal", why + "，已停止", True)
+                        break
+                    if new != level:
+                        tow_api.log("任务 %s 温控：%s -> %s（%s）" % (job["id"], level, new, why))
+                        level, level_since = new, now
+                        with self.lock:
+                            self.throttle = level
+                if level == "paused":
+                    if pause_started is None:
+                        pause_started = now
+                    if now - pause_started > float(th["max_pause_s"]):
+                        stop_reason = JobFailure("thermal", "温控暂停超过 %d 秒，停止并交回重新排队" % int(float(th["max_pause_s"])), True)
+                        break
+                elif pause_started is not None:
+                    paused_total += now - pause_started
+                    pause_started = None
+                run = duty_should_run(level, now - level_since, th["reduce_duty"], th["duty_period_s"])
+                if run and stopped:
+                    _signal_group(proc, signal.SIGCONT)
+                    stopped = False
+                elif not run and not stopped:
+                    _signal_group(proc, signal.SIGSTOP)
+                    stopped = True
                 with self.lock:
                     cancelled = bool(self.cancel_flags.get(job["id"]))
                     out_t = progress["out_time_s"]
@@ -902,21 +1332,14 @@ class Worker:
                         "out_time_s": round(out_t, 1),
                         "eta_s": round((duration - out_t) / progress["speed"], 0)
                         if progress["speed"] and duration and duration > out_t else None,
+                        "phase": "encoding",
+                        "throttle": level,
+                        "paused_s": round(paused_total + (now - pause_started if pause_started else 0.0), 1),
                     }
                     job["updated_at"] = tow_api.utc_now()
                 if cancelled:
                     stop_reason = "cancel"
                     break
-                if now >= next_thermal:
-                    next_thermal = now + float(tcfg["poll_s"])
-                    temp = read_max_temp_c(tcfg)
-                    if temp is not None and temp >= float(tcfg["stop_c"]):
-                        stop_reason = JobFailure("thermal", "温度 %.1f°C 到上限 %.0f°C，已停止" % (temp, float(tcfg["stop_c"])), True)
-                        break
-                    st = read_thermal_status(tcfg)
-                    if st is not None and baseline_status is not None and st != baseline_status:
-                        stop_reason = JobFailure("thermal", "Thermal Status 从 %d 变成 %d，已停止" % (baseline_status, st), True)
-                        break
                 if now >= next_mutex:
                     next_mutex = now + float(mcfg["poll_s"])
                     if mutex_active(mcfg):
@@ -928,6 +1351,8 @@ class Worker:
                 _terminate(proc)
             for t in readers:
                 t.join(timeout=5)
+            with self.lock:
+                self.throttle = "none"
         if stop_reason == "cancel":
             raise Cancelled()
         if isinstance(stop_reason, JobFailure):
@@ -937,18 +1362,23 @@ class Worker:
         self._check_cancel(job["id"])
 
 
-def _terminate(proc):
+def _signal_group(proc, sig):
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError, AttributeError):
-        proc.terminate()
+        try:
+            proc.send_signal(sig)
+        except ProcessLookupError:
+            pass
+
+
+def _terminate(proc):
+    _signal_group(proc, signal.SIGTERM)
+    _signal_group(proc, signal.SIGCONT)   # 被温控暂停的进程要继续才能处理 SIGTERM
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, AttributeError):
-            proc.kill()
+        _signal_group(proc, signal.SIGKILL)
         proc.wait(timeout=10)
 
 
@@ -975,7 +1405,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     worker, srv = start(cfg)
-    tow_api.log("tow-worker %s 监听 %s:%d，允许目录 %s" % (cfg["instance"], cfg["listen"], srv.server_address[1], cfg["allowed_roots"]))
+    version, missing, problem = worker.tools()
+    tow_api.log("tow-worker %s 监听 %s:%d，存储 %s，ffmpeg %s%s" % (
+        cfg["instance"], cfg["listen"], srv.server_address[1], worker.storage_support(), version,
+        "，缺编码器 %s" % missing if missing else (("，" + problem) if problem else "")))
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())

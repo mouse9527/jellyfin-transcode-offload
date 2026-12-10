@@ -1,6 +1,7 @@
 """worker 的纯函数：ffmpeg 命令、字幕规划、原片检查、成品校验、进度解析。"""
 
 import copy
+import os
 import unittest
 
 import tow_worker
@@ -205,6 +206,105 @@ class Misc(unittest.TestCase):
         self.assertTrue(s["video"]["hdr10"])
         self.assertEqual(s["audio"][0]["codec"], "truehd")
         self.assertEqual(s["size_bytes"], 42)
+
+
+
+TH = tow_worker.DEFAULT_CONFIG["throttle"]
+
+
+def R(b=None, c=None, st=None):
+    return {"battery_temp_c": b, "cpu_temp_c": c, "thermal_status": st}
+
+
+class Throttle(unittest.TestCase):
+    def d(self, prev, **kw):
+        return tow_worker.decide_throttle(prev, R(**kw), TH, 95)[0]
+
+    def test_tiers_by_battery(self):
+        self.assertEqual(self.d("none", b=35, c=60, st=0), "none")
+        self.assertEqual(self.d("none", b=40.5, c=60, st=0), "reduced")
+        self.assertEqual(self.d("none", b=43.0, c=60, st=0), "paused")
+
+    def test_cpu_and_status_also_count(self):
+        self.assertEqual(self.d("none", b=35, c=78), "reduced")
+        self.assertEqual(self.d("none", b=35, c=86), "paused")
+        self.assertEqual(self.d("none", b=35, st=1), "reduced")
+        self.assertEqual(self.d("none", b=35, st=2), "paused")
+
+    def test_hard_limits_stop(self):
+        self.assertEqual(self.d("none", b=35, c=95), "stop")
+        self.assertEqual(self.d("paused", b=35, st=4), "stop")
+
+    def test_resume_needs_cooling_below_resume_and_steps_through_reduced(self):
+        self.assertEqual(self.d("paused", b=41), "paused", "41°C 还没降到 38.5")
+        self.assertEqual(self.d("paused", b=39.5), "paused")
+        self.assertEqual(self.d("paused", b=38), "reduced", "降温后先降速")
+        self.assertEqual(self.d("reduced", b=38), "none")
+
+    def test_reduced_has_hysteresis(self):
+        self.assertEqual(self.d("reduced", b=39.5), "reduced")
+        self.assertEqual(self.d("none", b=39.5), "none")
+
+    def test_missing_readings_are_ignored(self):
+        self.assertEqual(self.d("none"), "none")
+        self.assertEqual(self.d("paused"), "reduced")
+
+    def test_duty_cycle(self):
+        self.assertTrue(tow_worker.duty_should_run("none", 123, 0.5, 10))
+        self.assertFalse(tow_worker.duty_should_run("paused", 0, 0.5, 10))
+        self.assertTrue(tow_worker.duty_should_run("reduced", 2, 0.5, 10))
+        self.assertFalse(tow_worker.duty_should_run("reduced", 7, 0.5, 10))
+        self.assertTrue(tow_worker.duty_should_run("reduced", 12, 0.5, 10))
+
+
+class Sensors(unittest.TestCase):
+    def test_dumpsys_battery(self):
+        out = "Current Battery Service state:\n  AC powered: true\n  status: 4\n  level: 63\n  temperature: 478\n"
+        self.assertEqual(tow_worker.parse_battery(out), {"temp_c": 47.8, "level": 63, "charging": False})
+
+    def test_termux_battery_status(self):
+        out = '{"health": "GOOD", "percentage": 81, "plugged": "PLUGGED_AC", "status": "CHARGING", "temperature": 36.4}'
+        self.assertEqual(tow_worker.parse_battery(out), {"temp_c": 36.4, "level": 81, "charging": True})
+
+    def test_garbage(self):
+        self.assertEqual(tow_worker.parse_battery("nope"), {"temp_c": None, "level": None, "charging": None})
+
+    def test_ffmpeg_version(self):
+        self.assertEqual(tow_worker.parse_ffmpeg_version("ffmpeg version 9.1 Copyright (c) 2000-2026"), "9.1")
+        self.assertEqual(tow_worker.parse_ffmpeg_version("ffmpeg version n8.1.2-termux"), "n8.1.2-termux")
+        self.assertIsNone(tow_worker.parse_ffmpeg_version(""))
+
+
+class CpuLimits(unittest.TestCase):
+    def test_prefix(self):
+        cpu = {"nice": 10, "affinity": "0-6", "nice_cmd": ["nice", "-n"], "taskset_cmd": ["taskset", "-c"]}
+        self.assertEqual(tow_worker.launch_prefix(cpu, which=lambda x: "/bin/" + x),
+                         (["nice", "-n", "10", "taskset", "-c", "0-6"], []))
+        self.assertEqual(tow_worker.launch_prefix(cpu, which=lambda x: None), ([], ["nice", "taskset"]))
+        self.assertEqual(tow_worker.launch_prefix({"nice": 0, "affinity": None}), ([], []))
+
+    def test_threads_and_input_args(self):
+        cfg = tow_worker.merge(CFG, {"cpu": {"threads": 3}})
+        args = tow_worker.build_ffmpeg_args(cfg, "http://h/s", worker_fixture.source_probe(), TARGET, "/t/o.part", [],
+                                            ["-reconnect", "1"])
+        self.assertEqual(flag(args, "-threads"), "3")
+        self.assertLess(args.index("-threads"), args.index("-i"))
+        self.assertLess(args.index("-reconnect"), args.index("-i"))
+        self.assertNotIn("-threads", tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/o", []))
+
+
+class Sources(unittest.TestCase):
+    def test_resolve(self):
+        self.assertEqual(tow_worker.resolve_source({"path": "/m/a.mkv"}), ("path", "/m/a.mkv"))
+        self.assertEqual(tow_worker.resolve_source({"uri": "file:///m/A%20B.mkv"}), ("path", "/m/A B.mkv"))
+        self.assertEqual(tow_worker.resolve_source({"uri": "http://h/files/v1/x/source"}), ("http", "http://h/files/v1/x/source"))
+
+    def test_external_subtitles_from_listing(self):
+        names = ["A (2020).zh.srt", "A (2020).en.ass", "Other.srt"]
+        emb, ext, skipped = tow_worker.plan_subtitles({"streams": []}, "/source/A (2020).mkv", "A - 2160p HEVC HDR10",
+                                                      "/stage", {"mode": "sidecar_text"}, lambda _d: names)
+        self.assertEqual(sorted(e["path"] for e in ext), ["/stage/A - 2160p HEVC HDR10.en.ass", "/stage/A - 2160p HEVC HDR10.zh.srt"])
+        self.assertEqual({os.path.basename(e["src"]) for e in ext}, {"A (2020).zh.srt", "A (2020).en.ass"})
 
 
 if __name__ == "__main__":

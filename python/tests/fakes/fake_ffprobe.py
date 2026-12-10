@@ -3,8 +3,13 @@ import sys
 
 path = sys.argv[-1]
 try:
-    with open(path, "rb") as f:
-        data = f.read()
+    if path.startswith("http://") or path.startswith("https://"):
+        import urllib.request
+        with urllib.request.urlopen(path, timeout=10) as r:
+            data = r.read()
+    else:
+        with open(path, "rb") as f:
+            data = f.read()
 except OSError as e:
     print(str(e), file=sys.stderr)
     sys.exit(1)

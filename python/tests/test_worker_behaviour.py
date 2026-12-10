@@ -1,4 +1,4 @@
-"""worker 运行期行为：温度、互斥、亮屏、失败清理、重启、字幕外挂、空间、暂停。"""
+"""worker 运行期行为：温控（降速 / 暂停 / 续跑 / 停止）、互斥、亮屏、失败清理、重启、字幕外挂、空间、手动暂停。"""
 
 import json
 import os
@@ -48,6 +48,16 @@ class Harness(unittest.TestCase):
         while time.time() < deadline:
             job = self.c.get(job_id)
             if job["state"] in states:
+                return job
+            time.sleep(0.05)
+        self.fail("timeout, last=%s" % job)
+
+    def wait_progress(self, job_id, pred, timeout=20):
+        deadline = time.time() + timeout
+        job = None
+        while time.time() < deadline:
+            job = self.c.get(job_id)
+            if pred(job["progress"]):
                 return job
             time.sleep(0.05)
         self.fail("timeout, last=%s" % job)
@@ -144,13 +154,50 @@ class WorkerBehaviour(Harness):
         self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".part")])
         self.assertEqual(self.env.awake_log()[-1], "stop")
 
-    def test_thermal_status_change_stops(self):
+    def test_thermal_status_critical_stops(self):
         _, _, req = self.submit(slow=True)
         self.wait(req["id"], ("running",))
         time.sleep(0.3)
-        self.env.set_ctl(thermal_status=1)
+        self.env.set_ctl(thermal_status=4)
         done = self.wait(req["id"])
         self.assertEqual(done["error"]["code"], "thermal")
+
+    def test_hot_battery_pauses_then_resumes(self):
+        self.env.set_ctl(slow_seconds=2)
+        _, _, req = self.submit(slow=True)
+        self.wait(req["id"], ("running",))
+        self.env.set_ctl(slow_seconds=2, battery_temp=44.0)
+        job = self.wait_progress(req["id"], lambda p: p.get("throttle") == "paused")
+        self.assertEqual(job["state"], "running", "暂停时任务仍是 running")
+        caps = self.c.capabilities()
+        self.assertEqual(caps["device"]["throttle"], "paused")
+        self.assertEqual(caps["device"]["battery_temp_c"], 44.0)
+        before = job["progress"]["out_time_s"]
+        time.sleep(0.6)
+        self.assertEqual(self.c.get(req["id"])["progress"]["out_time_s"], before, "暂停期间不前进")
+        self.env.set_ctl(slow_seconds=2, battery_temp=36.0)
+        done = self.wait(req["id"])
+        self.assertEqual(done["state"], "succeeded", done)
+        self.assertGreater(done["progress"]["paused_s"], 0.3)
+
+    def test_battery_blocks_new_jobs(self):
+        self.env.set_ctl(battery_temp=41.0)
+        status, body, _ = self.submit()
+        self.assertEqual(status, 503, body)
+        self.assertIn("battery:41C", self.c.capabilities()["health_reasons"])
+
+    def test_unreadable_battery_is_unhealthy(self):
+        self.env.set_ctl(battery_unreadable=True)
+        caps = self.c.capabilities()
+        self.assertFalse(caps["healthy"])
+        self.assertIn("battery_unreadable", caps["health_reasons"])
+
+    def test_capabilities_report_tools_and_storage(self):
+        caps = self.c.capabilities()
+        self.assertEqual(caps["ffmpeg_version"], "9.1-fake")
+        self.assertEqual(caps["storage"], {"source": ["path"], "output": ["path"]})
+        self.assertEqual(caps["device"]["battery_level"], 80)
+        self.assertTrue(caps["device"]["charging"])
 
     def test_mobile_mcp_preempts(self):
         _, _, req = self.submit(slow=True)
@@ -248,6 +295,42 @@ class WorkerBehaviour(Harness):
         self.assertEqual(job["error"]["code"], "worker_restarted")
         self.assertTrue(job["error"]["retryable"])
         self.assertFalse(os.path.exists(part))
+
+
+class PauseTooLong(Harness):
+    cfg_over = {"throttle": {"max_pause_s": 0.5}}
+
+    def test_long_pause_gives_job_back(self):
+        _, _, req = self.submit(slow=True)
+        self.wait(req["id"], ("running",))
+        self.env.set_ctl(battery_temp=45.0)
+        done = self.wait(req["id"])
+        self.assertEqual((done["error"]["code"], done["error"]["retryable"]), ("thermal", True))
+        self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".part")])
+
+
+class Reduced(Harness):
+    cfg_over = {"throttle": {"duty_period_s": 0.6, "reduce_duty": 0.5}}
+
+    def test_warm_battery_reduces_but_finishes(self):
+        # 开跑前电池 41°C 不接任务；先凉着提交，跑起来后再升温
+        self.env.set_ctl(slow_seconds=1.5)
+        _, _, req = self.submit(slow=True)
+        self.wait(req["id"], ("running",))
+        self.env.set_ctl(slow_seconds=1.5, battery_temp=41.0)
+        self.wait_progress(req["id"], lambda p: p.get("throttle") == "reduced")
+        done = self.wait(req["id"])
+        self.assertEqual(done["state"], "succeeded", done)
+
+
+class MissingEncoder(Harness):
+    def test_missing_mediacodec_is_unhealthy(self):
+        self.stop()
+        self.env.set_ctl(no_mediacodec=True)
+        self.start()
+        caps = self.c.capabilities()
+        self.assertFalse(caps["healthy"])
+        self.assertIn("encoder_missing:hevc_mediacodec", caps["health_reasons"])
 
 
 class NoSpace(Harness):

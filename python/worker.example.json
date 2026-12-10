@@ -1,12 +1,25 @@
 {
-  "instance": "mouse-mi-14",
+  "instance": "sakura-mi-14",
   "listen": "0.0.0.0",
   "port": 8765,
   "token_file": "~/.config/tow/token",
   "state_dir": "~/.local/state/tow",
-  "allowed_roots": ["/mnt/nas/VideoStation"],
+  "allowed_roots": [],
+  "storage": {
+    "http": true,
+    "staging_dir": "~/.local/state/tow/staging",
+    "upload_retries": 3
+  },
   "ffmpeg": ["ffmpeg"],
   "ffprobe": ["ffprobe"],
+  "cpu": {"threads": 4, "nice": 10, "affinity": "0-6"},
+  "battery": {"read_cmd": ["su", "-c", "dumpsys battery"]},
+  "throttle": {
+    "battery_reduce_c": 40, "battery_pause_c": 43, "battery_resume_c": 38.5,
+    "cpu_reduce_c": 75, "cpu_pause_c": 85, "cpu_resume_c": 70,
+    "status_reduce": 1, "status_pause": 2, "status_stop": 4,
+    "reduce_duty": 0.5, "duty_period_s": 10, "max_pause_s": 1800
+  },
   "thermal": {
     "read_cmd": ["su", "-c", "for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in cpu*|gpu*) cat $z/temp;; esac; done"],
     "status_cmd": ["su", "-c", "dumpsys thermalservice"],
@@ -19,10 +32,5 @@
     "check_cmd": ["su", "-c", "pgrep -f mobilecli"],
     "poll_s": 15
   },
-  "keep_awake": {
-    "start_cmds": [["su", "-c", "echo tow-worker > /sys/power/wake_lock"]],
-    "loop_cmds": [["su", "-c", "input keyevent 224"], ["su", "-c", "am start -n com.termux/.app.TermuxActivity"]],
-    "loop_s": 15,
-    "stop_cmds": [["su", "-c", "echo tow-worker > /sys/power/wake_unlock"]]
-  }
+  "keep_awake": {"start_cmds": [], "loop_cmds": [], "loop_s": 15, "stop_cmds": []}
 }
