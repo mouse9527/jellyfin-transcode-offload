@@ -234,6 +234,23 @@ class WorkerBehaviour(Harness):
         self.assertIn("GBR", done["error"]["message"])
         self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".mp4") or n.endswith(".part")])
 
+    def test_color_primaries_unknown_fails_with_own_code(self):
+        # 审查 R1：原色 unknown 和矩阵 GBR 上报的错误码要能区分（GitHub #12）
+        self.env.set_ctl(color_override={"color_primaries": "unknown"})
+        _, _, req = self.submit()
+        done = self.wait(req["id"])
+        self.assertEqual(done["state"], "failed")
+        self.assertEqual(done["error"]["code"], "verify_color_unknown")
+        self.assertNotEqual(done["error"]["code"], "verify_color_gbr")
+        self.assertTrue(done["error"]["retryable"])
+        self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".mp4") or n.endswith(".part")])
+
+    def test_color_primaries_missing_fails_with_unknown_code(self):
+        self.env.set_ctl(color_override={"color_primaries": None})
+        _, _, req = self.submit()
+        done = self.wait(req["id"])
+        self.assertEqual(done["error"]["code"], "verify_color_unknown")
+
     def test_sdr_tagged_smpte2084_fails(self):
         # E08、E09：SDR 目标的成品被标成 smpte2084
         self.env.set_ctl(color_override={"color_transfer": "smpte2084"})
