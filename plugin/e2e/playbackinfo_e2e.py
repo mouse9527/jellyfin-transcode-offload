@@ -164,6 +164,12 @@ def main():
         # 服务端重排 = 总开关 + 服务端子开关
         set_switches(PreferDirectPlayVersion=on, PreferDirectPlayServerReorder=on)
 
+    def web_switch():
+        # 网页脚本每次改选前问的开关状态：不带登录信息取
+        req = urllib.request.Request(api.base + "/TranscodeOffload/web/status")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read() or b"null"), r.headers.get("Cache-Control", "")
+
     def index_html():
         # 和浏览器一样取 /web/（File Transformation 只改写 /web/ 下的文件）
         req = urllib.request.Request(api.base + "/web/index.html", headers={"Accept-Encoding": "identity"})
@@ -211,13 +217,23 @@ def main():
         html = index_html()
         check(MARKER in html and html.count(MARKER) == 1 and html.index(MARKER) < html.rindex("</body>"),
               "总开关 + 网页子开关都开：index.html 在 </body> 前注入了一次脚本")
+        st, cc = web_switch()
+        check(st == {"Enabled": True} and "no-store" in cc, f"开关状态接口（匿名）回 Enabled=true、不缓存：{st} {cc}")
         set_switches(PreferDirectPlayVersion=False)
         check(MARKER not in index_html(), "总开关关掉：立即不再注入（不用重启）")
+        st, _ = web_switch()
+        check(st == {"Enabled": False}, f"总开关关掉：开关状态接口立即回 Enabled=false（已打开的页面据此停手）：{st}")
+        set_switches(PreferDirectPlayVersion=True, PreferDirectPlayWebScript=False)
+        st, _ = web_switch()
+        check(st == {"Enabled": False}, f"只关网页子开关：开关状态接口回 Enabled=false：{st}")
         set_switches(PreferDirectPlayVersion=False, PreferDirectPlayWebScript=False, PreferDirectPlayServerReorder=False)
     else:
         st = api.call("GET", "/TranscodeOffload/WebScript")
         check(st.get("FileTransformationFound") is False and st.get("Registered") is False,
               "没装 File Transformation：报告未检测到、不注册", st)
+
+    st, _ = web_switch()
+    check(st == {"Enabled": False}, f"收尾后开关状态接口回 Enabled=false：{st}")
 
     # 脚本本身不要求登录就能取到（index.html 在登录前加载它）
     req = urllib.request.Request(api.base + "/TranscodeOffload/web/directplay.js")

@@ -182,12 +182,21 @@ Jellyfin 12.4 的 `POST /Items/{itemId}/PlaybackInfo` 先按客户端上报的 D
   本插件启动时检测它：装了就按它 README 的反射接口注册一条 `index.html` 改写（`Integration/WebScriptInjector.cs`），
   没装就什么都不做；配置页显示检测 / 注册结果。改写回调每次请求都看开关，关着原样返回，开关切换不用重启。
 - 注入的是 `<script defer src="../TranscodeOffload/web/directplay.js">`，脚本由本插件的接口提供（不要求登录，脚本里没有配置和凭据）。
-- 脚本逻辑：详情页（`#/details?id=…`）的版本下拉框 `.selectSource` 有多个版本时，用 `canPlayType` / `MediaSource.isTypeSupported`
-  生成精简 DeviceProfile（只报浏览器明确能解的编码；HEVC HDR10 要 Main10 且支持 HDR10；从不报杜比视界 / HLG），
-  用页面的 `ApiClient` 调一次 `POST /Items/{id}/PlaybackInfo`，由 Jellyfin 判定；**只有**当前默认版本 `SupportsDirectPlay=false`、
-  另一个版本为 `true` 时，才把下拉框改成那个版本（原片优先于成品）并派发一次 `change`（页面据此刷新音轨 / 字幕 / 续播按钮）。
+- 脚本逻辑：详情页（`#/details?id=…`）的版本下拉框 `.selectSource` 有多个版本时：
+  1. 按 jellyfin-web 12.4 `browserDeviceProfile.js` 同样的 `canPlayType` 样本探测浏览器上限：H.264 profile / level（42 / 51 / 52）、
+     HEVC Main / Main 10 和 level（120 / 123 / 153 / 183 / 186）、AV1 level、VP9；动态范围只报 SDR，HDR10 要能解 10 bit 且支持 HDR10；
+     从不报杜比视界 / HLG / H.264 High 10；
+  2. 带着同样条件（`VideoProfile`、`VideoLevel`、`VideoRangeType`、`IsInterlaced`、`IsAnamorphic`）的精简 DeviceProfile，
+     用页面的 `ApiClient` 调一次 `POST /Items/{id}/PlaybackInfo`，由 Jellyfin 判定 `SupportsDirectPlay`；
+  3. 浏览器这边再核一遍候选版本的视频流：编码、profile、level、动态范围都要**有值且在上限内**（Jellyfin 对缺值的条件放行，这里缺值就当确认不了）；
+  4. **只有**当前默认版本 `SupportsDirectPlay=false`、另一个版本被判能直放且第 3 步核得过时，才准备改（原片优先于成品）；
+  5. 改之前先问一次插件开关 `GET /TranscodeOffload/web/status`（不用登录，只回 `{"Enabled": true|false}`，不缓存；出错当关），
+     关着就不改——所以**关掉开关后，已经打开的网页标签页也立即停手**，不用刷新；
+  6. 改下拉框并派发一次 `change`（页面据此刷新音轨 / 字幕 / 续播按钮）。
   用户手动改过下拉框（`isTrusted` 的 `change`）就不再动；重新进入详情页时再按规则跑一次。全程 `try/catch`，出错什么也不做。
-- 精简 profile 和网页真正播放时用的不完全一样（码率、字幕等限制），宁可少报：少报最坏是不换版本，不会换到放不了的版本。
+- 宁可少报：少报最坏是不换版本（退回现状），不会换到这个浏览器放不了的版本。
+- 回滚：关网页子开关或总开关即可（新打开的页面不再注入脚本；已打开的页面在下一次改选前查到开关已关就不改）。
+  想让已打开页面连脚本本身也卸掉，刷新页面即可，不是必须步骤。
 
 和「默认播放成品」的关系：默认播放成品时被点的就是成品，成品能直放就不动；Jellyfin 按文件名归组、原片当主版本（`default_is_source`）
 的片子，原片能直放时不动，放不了而成品能放时才改用成品。

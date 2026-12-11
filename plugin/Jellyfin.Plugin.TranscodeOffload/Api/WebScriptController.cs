@@ -24,6 +24,20 @@ public class WebScriptController : ControllerBase
         return Content(WebScriptInjector.ReadScript(), "application/javascript; charset=utf-8");
     }
 
+    /// <summary>
+    /// 网页脚本每次改选前问的开关状态（M-776 审查 R2）：只回总开关 + 网页子开关是否都开，不含其他信息，不要求登录；
+    /// 关掉开关后，已经打开的网页标签页也会停止改选。
+    /// </summary>
+    [HttpGet("web/status")]
+    [AllowAnonymous]
+    [Produces(MediaTypeNames.Application.Json)]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    public ActionResult<WebSwitchStatus> GetSwitch()
+    {
+        Response.Headers.CacheControl = "no-store";
+        return new WebSwitchStatus { Enabled = DirectPlaySwitches.WebScript(Plugin.Instance?.Configuration) };
+    }
+
     /// <summary>配置页用：File Transformation 装没装、注册成没成、开关是否生效。</summary>
     [HttpGet("WebScript")]
     [Authorize(Policy = "RequiresElevation")]
@@ -40,4 +54,10 @@ public class WebScriptController : ControllerBase
             Enabled = DirectPlaySwitches.WebScript(Plugin.Instance?.Configuration),
         };
     }
+}
+
+/// <summary>网页开关状态（只有一个布尔值）。</summary>
+public sealed class WebSwitchStatus
+{
+    public bool Enabled { get; set; }
 }

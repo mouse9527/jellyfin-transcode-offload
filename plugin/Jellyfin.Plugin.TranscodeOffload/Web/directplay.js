@@ -4,12 +4,14 @@
  * 由 File Transformation 注入 jellyfin-web 的 index.html（插件开关关着时不注入）。只做一件事：
  * 详情页的版本下拉框（.selectSource）渲染出多个版本后，用浏览器自己的解码能力生成一份精简 DeviceProfile，
  * 调一次 POST /Items/{id}/PlaybackInfo，由 Jellyfin 判定每个版本能不能直接播放；
- * 只有当前默认版本 SupportsDirectPlay=false、另一个版本为 true 时，才把下拉框改成能直放的版本（原片优先于成品）
- * 并派发一次 change（页面据此刷新音轨 / 字幕 / 续播按钮）。
+ * 只有当前默认版本 SupportsDirectPlay=false、另一个版本为 true、且浏览器这边按和 jellyfin-web 12.4 一样的上限
+ * （编码、profile、level、动态范围、隔行 / 非方形像素）核得过时，才把下拉框改成能直放的版本（原片优先于成品）
+ * 并派发一次 change（页面据此刷新音轨 / 字幕 / 续播按钮）。缺值、确认不了的候选一律不换。
+ * 改选前先问插件开关（/TranscodeOffload/web/status），关了就不改：已经打开的页面在关开关后也会停手。
  * 用户手动改过下拉框（isTrusted 的 change）就不再动；重新进入详情页时按规则再跑一次。
  * 全程 try/catch：找不到元素、接口失败、Jellyfin 升级后结构变了，都只是什么也不做（退回原行为）。
  *
- * 纯函数（pickDirectPlaySource / isOutputPath / itemIdFromHash / buildDeviceProfile）在 Node 里有单测
+ * 纯函数（probeLimits / fitsLimits / pickDirectPlaySource / isOutputPath / itemIdFromHash / buildDeviceProfile / switchOn）在 Node 里有单测
  * （plugin/web-tests/directplay.test.js），在 Node 里加载时只导出、不启动。
  */
 (function (root, factory) {
@@ -44,12 +46,134 @@
         return OUTPUT_NAME.test(name);
     }
 
+    function lower(x) {
+        return typeof x === 'string' ? x.toLowerCase() : '';
+    }
+
     /**
-     * 当前默认版本不能直放、另有能直放的版本时，返回要换成的版本 Id；否则返回 null。
-     * 能直放的里原片优先，其次成品；同类按返回顺序。和服务端 DirectPlayOrder 的规则一致。
+     * 浏览器的视频解码上限，照 jellyfin-web 12.4 browserDeviceProfile.js 的探测写（canPlayType 用同样的样本串）。
+     * 宁可少报：拿不准的（H.264 High 10、杜比视界、HLG）一律不报。
+     * probe：{ video(mime) -> bool, audio(mime) -> bool, mse(mime) -> bool, hdr10: bool }。
      */
-    function pickDirectPlaySource(currentId, sources) {
-        if (!currentId || !sources || typeof sources.length !== 'number') {
+    function probeLimits(probe) {
+        function v(mime) {
+            return !!(probe && ((probe.video && probe.video(mime)) || (probe.mse && probe.mse(mime))));
+        }
+        function a(mime) {
+            return !!(probe && ((probe.audio && probe.audio(mime)) || (probe.mse && probe.mse(mime))));
+        }
+        var hdr10 = !!(probe && probe.hdr10);
+        var hdrRanges = ['SDR', 'HDR10', 'HDR10Plus'];
+        var video = {};
+
+        if (v('video/mp4; codecs="avc1.42E01E"') || v('video/mp4; codecs="avc1.640029"')) {
+            var h264Level = 42;
+            if (v('video/mp4; codecs="avc1.640833"')) { h264Level = 51; }
+            if (v('video/mp4; codecs="avc1.640834"')) { h264Level = 52; }
+            video.h264 = { profiles: ['high', 'main', 'baseline', 'constrained baseline'], maxLevel: h264Level, ranges: ['SDR'] };
+        }
+
+        if (v('video/mp4; codecs="hvc1.1.L120"') || v('video/mp4; codecs="hev1.1.L120"')
+            || v('video/mp4; codecs="hvc1.1.0.L120"') || v('video/mp4; codecs="hev1.1.0.L120"')) {
+            var hevcLevel = 120;
+            var hevcProfiles = ['main'];
+            if (v('video/mp4; codecs="hvc1.1.4.L123"') || v('video/mp4; codecs="hev1.1.4.L123"')) { hevcLevel = 123; }
+            if (v('video/mp4; codecs="hvc1.2.4.L123"') || v('video/mp4; codecs="hev1.2.4.L123"')) { hevcLevel = 123; hevcProfiles = ['main', 'main 10']; }
+            if (v('video/mp4; codecs="hvc1.2.4.L153"') || v('video/mp4; codecs="hev1.2.4.L153"')) { hevcLevel = 153; hevcProfiles = ['main', 'main 10']; }
+            if (v('video/mp4; codecs="hvc1.2.4.L183"') || v('video/mp4; codecs="hev1.2.4.L183"')) { hevcLevel = 183; hevcProfiles = ['main', 'main 10']; }
+            if (v('video/mp4; codecs="hvc1.2.4.L186"') || v('video/mp4; codecs="hev1.2.4.L186"')) { hevcLevel = 186; hevcProfiles = ['main', 'main 10']; }
+            var main10 = hevcProfiles.indexOf('main 10') >= 0;
+            video.hevc = { profiles: hevcProfiles, maxLevel: hevcLevel, ranges: hdr10 && main10 ? hdrRanges : ['SDR'] };
+        }
+
+        if (v('video/mp4; codecs="av01.0.15M.08"')) {
+            var av1Level = 15;
+            for (var lv = 16; lv <= 19; lv++) {
+                if (v('video/mp4; codecs="av01.0.' + lv + 'M.08"') && v('video/mp4; codecs="av01.0.' + lv + 'M.10"')) { av1Level = lv; }
+            }
+            var av110 = v('video/mp4; codecs="av01.0.15M.10"');
+            video.av1 = { profiles: ['main'], maxLevel: av1Level, ranges: hdr10 && av110 ? hdrRanges : ['SDR'] };
+        }
+
+        if (v('video/webm; codecs="vp9"') || v('video/webm; codecs="vp09.00.10.08"')) {
+            video.vp9 = { ranges: hdr10 ? hdrRanges : ['SDR'] };
+        }
+        if (v('video/webm; codecs="vp8"')) {
+            video.vp8 = { ranges: ['SDR'] };
+        }
+
+        var audioMp4 = [];
+        if (a('audio/mp4; codecs="mp4a.40.2"')) { audioMp4.push('aac'); }
+        if (a('audio/mpeg')) { audioMp4.push('mp3'); }
+        if (a('audio/mp4; codecs="ac-3"')) { audioMp4.push('ac3'); }
+        if (a('audio/mp4; codecs="ec-3"')) { audioMp4.push('eac3'); }
+        if (a('audio/mp4; codecs="opus"') || a('audio/ogg; codecs="opus"')) { audioMp4.push('opus'); }
+        if (a('audio/flac') || a('audio/mp4; codecs="flac"')) { audioMp4.push('flac'); }
+        var audioWebm = [];
+        if (a('audio/webm; codecs="opus"') || a('audio/ogg; codecs="opus"')) { audioWebm.push('opus'); }
+        if (a('audio/webm; codecs="vorbis"') || a('audio/ogg; codecs="vorbis"')) { audioWebm.push('vorbis'); }
+
+        return {
+            video: video,
+            // 和 jellyfin-web canPlayMkv 一样只看容器本身
+            mkv: v('video/x-matroska') || v('video/mkv'),
+            audioMp4: audioMp4,
+            audioWebm: audioWebm
+        };
+    }
+
+    function firstVideoStream(source) {
+        var streams = source && source.MediaStreams;
+        if (!streams || typeof streams.length !== 'number') {
+            return null;
+        }
+        for (var i = 0; i < streams.length; i++) {
+            if (streams[i] && streams[i].Type === 'Video') {
+                return streams[i];
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 浏览器这边再核一遍候选版本的视频流：编码、profile、level、动态范围都要**有值且在上限内**，不是隔行、不是非方形像素。
+     * Jellyfin 对缺值的条件按「不要求」放行，这里缺值就当确认不了，不换。
+     */
+    function fitsLimits(source, limits) {
+        if (!limits || !limits.video) {
+            return false;
+        }
+        var vs = firstVideoStream(source);
+        if (!vs) {
+            return false;
+        }
+        var c = limits.video[lower(vs.Codec)];
+        if (!c) {
+            return false;
+        }
+        if (!vs.VideoRangeType || c.ranges.indexOf(vs.VideoRangeType) < 0) {
+            return false;
+        }
+        if (c.maxLevel) {
+            if (typeof vs.Level !== 'number' || !(vs.Level > 0) || vs.Level > c.maxLevel) {
+                return false;
+            }
+        }
+        if (c.profiles && c.profiles.indexOf(lower(vs.Profile)) < 0) {
+            return false;
+        }
+        if (vs.IsInterlaced === true || vs.IsAnamorphic === true) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * 当前默认版本被 Jellyfin 判为不能直放、另有版本被判为能直放且浏览器这边也核得过时，返回要换成的版本 Id；否则返回 null。
+     * 能直放的里原片优先，其次成品；同类按返回顺序。和服务端 DirectPlayOrder 的规则一致。没有 limits 时一律不换。
+     */
+    function pickDirectPlaySource(currentId, sources, limits) {
+        if (!currentId || !sources || typeof sources.length !== 'number' || !limits) {
             return null;
         }
         var current = null;
@@ -68,7 +192,7 @@
         var firstOutput = null;
         for (i = 0; i < sources.length; i++) {
             var s = sources[i];
-            if (!s || s.Id === currentId || s.SupportsDirectPlay !== true) {
+            if (!s || s.Id === currentId || s.SupportsDirectPlay !== true || !fitsLimits(s, limits)) {
                 continue;
             }
             if (isOutputPath(s.Path)) {
@@ -103,71 +227,45 @@
         return null;
     }
 
-    /**
-     * 精简 DeviceProfile。probe：{ video(mime) -> bool, audio(mime) -> bool, mse(mime) -> bool, hdr10: bool }。
-     * 只声明浏览器明确说能解的编码；宁可少报（最坏是不换版本），不要多报（多报会换到放不了的版本）。
-     */
-    function buildDeviceProfile(probe) {
-        function v(mime) {
-            return !!(probe && ((probe.video && probe.video(mime)) || (probe.mse && probe.mse(mime))));
+    function videoConditions(c) {
+        var conds = [{ Condition: 'EqualsAny', Property: 'VideoRangeType', Value: c.ranges.join('|'), IsRequired: false }];
+        if (c.profiles) {
+            conds.push({ Condition: 'EqualsAny', Property: 'VideoProfile', Value: c.profiles.join('|'), IsRequired: false });
         }
-        function a(mime) {
-            return !!(probe && ((probe.audio && probe.audio(mime)) || (probe.mse && probe.mse(mime))));
+        if (c.maxLevel) {
+            conds.push({ Condition: 'LessThanEqual', Property: 'VideoLevel', Value: String(c.maxLevel), IsRequired: false });
         }
+        conds.push({ Condition: 'NotEquals', Property: 'IsInterlaced', Value: 'true', IsRequired: false });
+        conds.push({ Condition: 'NotEquals', Property: 'IsAnamorphic', Value: 'true', IsRequired: false });
+        return conds;
+    }
 
-        var h264 = v('video/mp4; codecs="avc1.640029"') || v('video/mp4; codecs="avc1.42E01E"');
-        var hevc = v('video/mp4; codecs="hvc1.1.6.L120.90"') || v('video/mp4; codecs="hev1.1.6.L120.90"')
-            || v('video/mp4; codecs="hvc1.1.L120"') || v('video/mp4; codecs="hvc1.1.0.L120"');
-        var hevcMain10 = hevc && (v('video/mp4; codecs="hvc1.2.4.L153.B0"') || v('video/mp4; codecs="hvc1.2.4.L123"'));
-        var av1 = v('video/mp4; codecs="av01.0.08M.08"') || v('video/webm; codecs="av01.0.08M.08"');
-        var vp9 = v('video/webm; codecs="vp9"') || v('video/webm; codecs="vp09.00.10.08"');
-        var vp8 = v('video/webm; codecs="vp8"');
-        // 和 jellyfin-web canPlayMkv 一样只看容器本身
-        var mkv = v('video/x-matroska') || v('video/mkv');
-
-        var audioMp4 = [];
-        if (a('audio/mp4; codecs="mp4a.40.2"')) { audioMp4.push('aac'); }
-        if (a('audio/mpeg')) { audioMp4.push('mp3'); }
-        if (a('audio/mp4; codecs="ac-3"')) { audioMp4.push('ac3'); }
-        if (a('audio/mp4; codecs="ec-3"')) { audioMp4.push('eac3'); }
-        if (a('audio/mp4; codecs="opus"') || a('audio/ogg; codecs="opus"')) { audioMp4.push('opus'); }
-        if (a('audio/flac') || a('audio/mp4; codecs="flac"')) { audioMp4.push('flac'); }
-        var audioWebm = [];
-        if (a('audio/webm; codecs="opus"') || a('audio/ogg; codecs="opus"')) { audioWebm.push('opus'); }
-        if (a('audio/webm; codecs="vorbis"') || a('audio/ogg; codecs="vorbis"')) { audioWebm.push('vorbis'); }
-
-        var videoMp4 = [];
-        if (h264) { videoMp4.push('h264'); }
-        if (hevc) { videoMp4.push('hevc'); }
-        if (av1) { videoMp4.push('av1'); }
-        var videoWebm = [];
-        if (vp8) { videoWebm.push('vp8'); }
-        if (vp9) { videoWebm.push('vp9'); }
-        if (av1) { videoWebm.push('av1'); }
+    /** 由 probeLimits 的结果生成精简 DeviceProfile（条件和 jellyfin-web 12.4 同名同值）。 */
+    function buildDeviceProfile(limits) {
+        var lim = limits || { video: {}, mkv: false, audioMp4: [], audioWebm: [] };
+        var vid = lim.video || {};
+        var videoMp4 = ['h264', 'hevc', 'av1'].filter(function (k) { return !!vid[k]; });
+        var videoWebm = ['vp8', 'vp9', 'av1'].filter(function (k) { return !!vid[k]; });
+        var audioMp4 = (lim.audioMp4 || []).join(',');
+        var audioWebm = (lim.audioWebm || []).join(',');
 
         var direct = [];
         if (videoMp4.length) {
-            direct.push({ Container: 'mp4,m4v,mov', Type: 'Video', VideoCodec: videoMp4.join(','), AudioCodec: audioMp4.join(',') });
-            if (mkv) {
-                direct.push({ Container: 'mkv', Type: 'Video', VideoCodec: videoMp4.join(','), AudioCodec: audioMp4.join(',') });
+            direct.push({ Container: 'mp4,m4v,mov', Type: 'Video', VideoCodec: videoMp4.join(','), AudioCodec: audioMp4 });
+            if (lim.mkv) {
+                direct.push({ Container: 'mkv', Type: 'Video', VideoCodec: videoMp4.join(','), AudioCodec: audioMp4 });
             }
         }
         if (videoWebm.length) {
-            direct.push({ Container: 'webm', Type: 'Video', VideoCodec: videoWebm.join(','), AudioCodec: audioWebm.join(',') });
+            direct.push({ Container: 'webm', Type: 'Video', VideoCodec: videoWebm.join(','), AudioCodec: audioWebm });
         }
 
-        // 动态范围：只报 SDR，HDR10 要浏览器能解 HEVC Main10 且支持 HDR10；不报任何杜比视界 / HLG
-        var hevcRanges = 'SDR' + (hevcMain10 && probe && probe.hdr10 ? '|HDR10|HDR10Plus' : '');
-        var otherHdr = probe && probe.hdr10 ? '|HDR10|HDR10Plus' : '';
-        var codecProfiles = [
-            { Type: 'Video', Codec: 'h264', Conditions: [{ Condition: 'EqualsAny', Property: 'VideoRangeType', Value: 'SDR', IsRequired: false }] },
-            { Type: 'Video', Codec: 'hevc', Conditions: [{ Condition: 'EqualsAny', Property: 'VideoRangeType', Value: hevcRanges, IsRequired: false }] },
-            { Type: 'Video', Codec: 'av1', Conditions: [{ Condition: 'EqualsAny', Property: 'VideoRangeType', Value: 'SDR' + otherHdr, IsRequired: false }] },
-            { Type: 'Video', Codec: 'vp9', Conditions: [{ Condition: 'EqualsAny', Property: 'VideoRangeType', Value: 'SDR' + otherHdr, IsRequired: false }] }
-        ];
-        if (hevc && !hevcMain10) {
-            codecProfiles[1].Conditions.push({ Condition: 'LessThanEqual', Property: 'VideoBitDepth', Value: '8', IsRequired: false });
-        }
+        var codecProfiles = [];
+        ['h264', 'hevc', 'av1', 'vp9', 'vp8'].forEach(function (k) {
+            if (vid[k]) {
+                codecProfiles.push({ Type: 'Video', Codec: k, Conditions: videoConditions(vid[k]) });
+            }
+        });
 
         return {
             Name: 'Transcode Offload directplay probe',
@@ -188,6 +286,11 @@
                 { Format: 'pgssub', Method: 'External' }
             ]
         };
+    }
+
+    /** 插件开关状态接口（/TranscodeOffload/web/status）的返回：只有明确为 true 才算开，其他（含出错）都算关。 */
+    function switchOn(status) {
+        return !!(status && (status.Enabled === true || status.enabled === true));
     }
 
     function browserProbe(win) {
@@ -265,11 +368,21 @@
             }
         }
 
-        function requestPlaybackInfo(apiClient, itemId) {
+        // 每次改选前都向插件问一次开关（不用登录、只回一个布尔值）：关掉开关后，已经打开的页面也立即停手。出错当关。
+        function fetchSwitch(apiClient) {
+            if (!win.fetch) {
+                return Promise.resolve(false);
+            }
+            return win.fetch(apiClient.getUrl('TranscodeOffload/web/status'), { cache: 'no-store', credentials: 'omit' })
+                .then(function (r) { return r && r.ok ? r.json() : null; })
+                .then(switchOn, function () { return false; });
+        }
+
+        function requestPlaybackInfo(apiClient, itemId, limits) {
             var userId = apiClient.getCurrentUserId();
             var body = {
                 UserId: userId,
-                DeviceProfile: buildDeviceProfile(browserProbe(win)),
+                DeviceProfile: buildDeviceProfile(limits),
                 MaxStreamingBitrate: 200000000,
                 AutoOpenLiveStream: false
             };
@@ -319,28 +432,35 @@
                 }
                 var mine = state;
                 var before = select.value;
+                var limits = probeLimits(browserProbe(win));
                 mine.running = true;
-                requestPlaybackInfo(apiClient, itemId).then(function (info) {
+                var finish = function () {
                     mine.running = false;
                     mine.done = true;
-                    try {
-                        // 期间换了页面、用户动过下拉框：不动
-                        if (state !== mine || mine.touched || select.value !== before || !select.isConnected) {
-                            return;
-                        }
-                        var target = pickDirectPlaySource(before, info && info.MediaSources);
-                        if (!target || optionIds(select).indexOf(target) < 0) {
-                            return;
-                        }
-                        select.value = target;
-                        select.dispatchEvent(new win.Event('change', { bubbles: true }));
-                        log('default version ' + before + ' cannot direct play here, switched to ' + target);
-                    } catch (e) {
-                        log('apply failed', e);
+                };
+                requestPlaybackInfo(apiClient, itemId, limits).then(function (info) {
+                    var target = pickDirectPlaySource(before, info && info.MediaSources, limits);
+                    if (!target) {
+                        finish();
+                        return null;
                     }
-                }, function (err) {
-                    mine.running = false;
-                    mine.done = true;
+                    return fetchSwitch(apiClient).then(function (on) {
+                        finish();
+                        try {
+                            // 开关已关、期间换了页面、用户动过下拉框：不动
+                            if (!on || state !== mine || mine.touched || select.value !== before || !select.isConnected
+                                || optionIds(select).indexOf(target) < 0) {
+                                return;
+                            }
+                            select.value = target;
+                            select.dispatchEvent(new win.Event('change', { bubbles: true }));
+                            log('default version ' + before + ' cannot direct play here, switched to ' + target);
+                        } catch (e) {
+                            log('apply failed', e);
+                        }
+                    });
+                }).then(null, function (err) {
+                    finish();
                     log('PlaybackInfo failed', err);
                 });
             } catch (e) {
@@ -372,9 +492,12 @@
 
     return {
         isOutputPath: isOutputPath,
+        probeLimits: probeLimits,
+        fitsLimits: fitsLimits,
         pickDirectPlaySource: pickDirectPlaySource,
         itemIdFromHash: itemIdFromHash,
         buildDeviceProfile: buildDeviceProfile,
+        switchOn: switchOn,
         start: start
     };
 });
