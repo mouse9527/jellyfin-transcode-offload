@@ -20,6 +20,25 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>挂版本时让成品当主版本（默认播放成品）。Owner 2026-12-10：合并后默认播放成品版本。</summary>
     public bool PreferOutputAsDefault { get; set; } = true;
 
+    /// <summary>
+    /// 播放时按客户端能力选版本（M-776）的总开关：被点的版本这台设备不能直接播放、同组里有能直放的版本时，改用能直放的
+    /// （原片优先于成品）。下面两个子开关分别管电视等原生客户端（服务端重排）和网页（注入脚本），总开关和子开关都开才生效。
+    /// 和 <see cref="Enabled"/> 独立；默认都关。
+    /// </summary>
+    public bool PreferDirectPlayVersion { get; set; }
+
+    /// <summary>
+    /// 子开关：服务端重排 <c>POST /Items/{id}/PlaybackInfo</c> 返回的版本顺序。只对不带 <c>MediaSourceId</c> 的客户端
+    /// （例如 Android TV）有用；Jellyfin Web 12.4 播放时总带 <c>MediaSourceId</c>，靠它不生效。默认关。
+    /// </summary>
+    public bool PreferDirectPlayServerReorder { get; set; }
+
+    /// <summary>
+    /// 子开关：经 File Transformation 插件往 jellyfin-web 的 <c>index.html</c> 注入脚本，详情页用浏览器自身能力判断后
+    /// 改版本下拉框的默认值。没装 File Transformation 时不生效。默认关。
+    /// </summary>
+    public bool PreferDirectPlayWebScript { get; set; }
+
     /// <summary>每次扫描最多新提交几部（服务端会排队；限一下避免一次塞几百个）。</summary>
     public int MaxSubmitPerRun { get; set; } = 20;
 
