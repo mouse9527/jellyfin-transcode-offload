@@ -7,6 +7,9 @@
 4. 开关关回去立即恢复 Jellyfin 原行为；
 5. （--file-transformation）装了 File Transformation 12.4 时：插件检测到并注册成功；只有总开关 + 网页子开关都开时
    /web/index.html 才注入一次脚本，关掉立即不注入；没装时报告未检测到；脚本匿名可取。
+6. （M-815）默认 PGS 渲染脚本：开关 DefaultRenderPgsWebScript 默认开；装了 File Transformation 时 index.html 在 <head>
+   最前面（jellyfin-web 自己的脚本之前）注入一次，和选版本脚本互不影响，关掉立即不注入；脚本接口匿名可取，
+   开关关着时只回空注释。
 
 片库由 workflow 事先用容器里的 jellyfin-ffmpeg 生成：
   /media/Movies/E2E Movie (2020)/E2E Movie (2020).mkv                  原片，mpeg4（测试设备放不了）
@@ -23,6 +26,8 @@ import urllib.request
 
 PLUGIN_ID = "e8ecaa6d-c322-471d-a34b-49e9b8092548"
 MARKER = 'data-transcode-offload="directplay"'
+PGS_MARKER = 'data-transcode-offload="pgsdefault"'
+PGS_TAG_START = '<script defer src="../TranscodeOffload/web/pgsdefault.js"'
 CLIENT = 'MediaBrowser Client="m776-e2e", Device="ci", DeviceId="m776-e2e-1", Version="1.0"'
 
 TRANSCODE = [{"Container": "ts", "Type": "Video", "VideoCodec": "h264", "AudioCodec": "aac",
@@ -180,6 +185,7 @@ def main():
     cfg = api.call("GET", f"/Plugins/{PLUGIN_ID}/Configuration")
     check(cfg.get("PreferDirectPlayVersion") is False and cfg.get("PreferDirectPlayServerReorder") is False
           and cfg.get("PreferDirectPlayWebScript") is False, "总开关和两个子开关默认都关", cfg)
+    check(cfg.get("DefaultRenderPgsWebScript") is True, "默认 PGS 渲染开关默认开（M-815）", cfg)
     s = playback([MP4_H264])
     by_id = {x["Id"]: x for x in s}
     check(by_id[src_id]["SupportsDirectPlay"] is False and by_id[out_id]["SupportsDirectPlay"] is True,
@@ -205,18 +211,35 @@ def main():
     s = playback([MP4_H264])
     check(s[0]["Id"] == src_id, "开关关回去：恢复 Jellyfin 原顺序", summary(s))
 
+    def pgs_script():
+        req = urllib.request.Request(api.base + "/TranscodeOffload/web/pgsdefault.js")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read().decode("utf-8"), r.headers.get("Content-Type", ""), r.headers.get("Cache-Control", "")
+
+    def check_pgs_in_head(html, what):
+        check(html.count(PGS_MARKER) == 1, f"{what}：index.html 注入了一次默认 PGS 渲染脚本")
+        at = html.find(PGS_TAG_START)
+        head_end = html.lower().find("</head>")
+        check(at >= 0 and head_end >= 0 and at < head_end, f"{what}：默认 PGS 渲染脚本在 <head> 里")
+        check(html.find("<script") == at, f"{what}：默认 PGS 渲染脚本排在页面所有脚本之前（jellyfin-web 自己的脚本之后才执行）")
+
     # 4. 网页端：File Transformation 注入脚本
     if a.file_transformation:
         st = api.call("GET", "/TranscodeOffload/WebScript")
         check(st.get("FileTransformationFound") is True and st.get("Registered") is True and not st.get("Error"),
               "检测到 File Transformation 并已注册 index.html 改写", st)
-        check(MARKER not in index_html(), "网页子开关关着：index.html 没有注入脚本")
+        check(st.get("PgsDefaultEnabled") is True and st.get("Enabled") is False,
+              "状态接口：默认 PGS 渲染在注入、选版本没注入", st)
+        html = index_html()
+        check(MARKER not in html, "网页子开关关着：index.html 没有注入选版本脚本")
+        check_pgs_in_head(html, "默认配置")
         set_switches(PreferDirectPlayVersion=True, PreferDirectPlayWebScript=False, PreferDirectPlayServerReorder=True)
         check(MARKER not in index_html(), "只开总开关和服务端子开关：index.html 仍不注入")
         set_switches(PreferDirectPlayWebScript=True)
         html = index_html()
         check(MARKER in html and html.count(MARKER) == 1 and html.index(MARKER) < html.rindex("</body>"),
               "总开关 + 网页子开关都开：index.html 在 </body> 前注入了一次脚本")
+        check_pgs_in_head(html, "两个网页脚本都开")
         st, cc = web_switch()
         check(st == {"Enabled": True} and "no-store" in cc, f"开关状态接口（匿名）回 Enabled=true、不缓存：{st} {cc}")
         set_switches(PreferDirectPlayVersion=False)
@@ -227,10 +250,25 @@ def main():
         st, _ = web_switch()
         check(st == {"Enabled": False}, f"只关网页子开关：开关状态接口回 Enabled=false：{st}")
         set_switches(PreferDirectPlayVersion=False, PreferDirectPlayWebScript=False, PreferDirectPlayServerReorder=False)
+
+        # M-815：关掉默认 PGS 渲染 → 立即不注入、脚本接口回空；选版本照常；再打开恢复
+        set_switches(DefaultRenderPgsWebScript=False, PreferDirectPlayVersion=True, PreferDirectPlayWebScript=True)
+        html = index_html()
+        check(PGS_MARKER not in html and html.count(MARKER) == 1, "关掉默认 PGS 渲染：不再注入它，选版本脚本照常注入")
+        st = api.call("GET", "/TranscodeOffload/WebScript")
+        check(st.get("PgsDefaultEnabled") is False and st.get("Enabled") is True, "状态接口：PGS 关、选版本开", st)
+        set_switches(PreferDirectPlayVersion=False, PreferDirectPlayWebScript=False)
+        check(PGS_MARKER not in index_html() and MARKER not in index_html(), "两个网页开关都关：index.html 原样")
+        js, _, _ = pgs_script()
+        check("localStorage" not in js and "subtitlerenderpgs" not in js, f"开关关着：PGS 脚本接口只回空注释：{js!r}")
+        set_switches(DefaultRenderPgsWebScript=True)
+        check_pgs_in_head(index_html(), "重新打开默认 PGS 渲染（不用重启）")
     else:
         st = api.call("GET", "/TranscodeOffload/WebScript")
         check(st.get("FileTransformationFound") is False and st.get("Registered") is False,
               "没装 File Transformation：报告未检测到、不注册", st)
+        html = index_html()
+        check(PGS_MARKER not in html and MARKER not in html, "没装 File Transformation：index.html 原样（默认 PGS 渲染开关开着也不注入）")
 
     st, _ = web_switch()
     check(st == {"Enabled": False}, f"收尾后开关状态接口回 Enabled=false：{st}")
@@ -241,6 +279,11 @@ def main():
         js = r.read().decode("utf-8")
         ctype = r.headers.get("Content-Type", "")
     check("pickDirectPlaySource" in js and "javascript" in ctype, f"匿名取脚本 200（{ctype}）")
+
+    js, ctype, cc = pgs_script()
+    check("applyDefault" in js and "subtitlerenderpgs" in js and "tow-pgs-default-v1" in js
+          and "javascript" in ctype and "no-cache" in cc,
+          f"默认 PGS 渲染开关开着：匿名取 PGS 脚本 200、不缓存（{ctype} / {cc}）")
 
     if a.container:
         logs = subprocess.run(["docker", "logs", a.container], capture_output=True, text=True, errors="replace")

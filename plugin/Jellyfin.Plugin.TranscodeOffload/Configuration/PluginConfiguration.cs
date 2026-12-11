@@ -39,6 +39,14 @@ public class PluginConfiguration : BasePluginConfiguration
     /// </summary>
     public bool PreferDirectPlayWebScript { get; set; }
 
+    /// <summary>
+    /// 网页默认打开「实验性 PGS 和 VobSub 字幕渲染」（M-815）：经 File Transformation 往 jellyfin-web 的 <c>index.html</c>
+    /// 注入脚本，浏览器第一次遇到时把 localStorage 的 <c>subtitlerenderpgs</c> 写成 <c>"true"</c>（留标记，用户自己关掉后不改回）。
+    /// 和 <see cref="Enabled"/>、<see cref="PreferDirectPlayVersion"/> 都独立。<b>默认开</b>（Owner 2026-12-11：能在服务端默认打开就不用转）。
+    /// 没装 File Transformation 时不生效。
+    /// </summary>
+    public bool DefaultRenderPgsWebScript { get; set; } = true;
+
     /// <summary>每次扫描最多新提交几部（服务端会排队；限一下避免一次塞几百个）。</summary>
     public int MaxSubmitPerRun { get; set; } = 20;
 

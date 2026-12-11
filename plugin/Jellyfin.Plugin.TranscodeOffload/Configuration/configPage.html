@@ -65,6 +65,13 @@
                     </label>
                     <div class="fieldDescription checkboxFieldDescription">需要先装 File Transformation 插件（经它往网页注入脚本）。<span id="webScriptStatus"></span></div>
                 </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="DefaultRenderPgsWebScript" type="checkbox" is="emby-checkbox" />
+                        <span>网页：默认打开「实验性 PGS 和 VobSub 字幕渲染」</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription">每个浏览器第一次打开 Jellyfin 网页时，把「设置 → 字幕」里的这个开关打开，网页放 PGS 图形字幕时由浏览器自己画、不要求服务端烧字幕。只写一次：用户以后自己关掉不会被改回。关掉本项只是不再写，已经被打开的浏览器不会自动变回去。DVD 字幕（MKV 里的 dvd_subtitle）不受影响。和上面的开关都独立，默认开；需要 File Transformation。<span id="pgsScriptStatus"></span></div>
+                </div>
                 <div class="inputContainer">
                     <input is="emby-input" type="number" id="MaxSubmitPerRun" min="1" max="500" label="每次扫描最多提交" />
                 </div>
@@ -90,7 +97,7 @@
         var page = document.querySelector('#TranscodeOffloadConfigPage');
         var loaded = false;
         var fields = ['ServiceUrl', 'TokenEnvVar', 'TokenFile', 'MaxSubmitPerRun', 'MaxAttempts', 'ScanCooldownMinutes', 'RulesJson'];
-        var checks = ['Enabled', 'PreferOutputAsDefault', 'PreferDirectPlayVersion', 'PreferDirectPlayServerReorder', 'PreferDirectPlayWebScript'];
+        var checks = ['Enabled', 'PreferOutputAsDefault', 'PreferDirectPlayVersion', 'PreferDirectPlayServerReorder', 'PreferDirectPlayWebScript', 'DefaultRenderPgsWebScript'];
         var config = null;
 
         function load() {
@@ -110,16 +117,22 @@
 
         function loadWebScriptStatus() {
             var el = page.querySelector('#webScriptStatus');
-            ApiClient.getJSON(ApiClient.getUrl('TranscodeOffload/WebScript')).then(function (s) {
+            var pgsEl = page.querySelector('#pgsScriptStatus');
+            function show(s, enabled) {
                 if (!s.FileTransformationFound) {
-                    el.textContent = '当前状态：没检测到 File Transformation，网页端不会生效（装好后重启 Jellyfin）。';
-                } else if (!s.Registered) {
-                    el.textContent = '当前状态：检测到 File Transformation，但注册失败：' + (s.Error || '未知原因') + '。';
-                } else {
-                    el.textContent = '当前状态：已向 File Transformation 注册' + (s.Enabled ? '，正在注入。' : '；开关关着，不注入。');
+                    return '当前状态：没检测到 File Transformation，网页端不会生效（装好后重启 Jellyfin）。';
                 }
+                if (!s.Registered) {
+                    return '当前状态：检测到 File Transformation，但注册失败：' + (s.Error || '未知原因') + '。';
+                }
+                return '当前状态：已向 File Transformation 注册' + (enabled ? '，正在注入。' : '；开关关着，不注入。');
+            }
+            ApiClient.getJSON(ApiClient.getUrl('TranscodeOffload/WebScript')).then(function (s) {
+                el.textContent = show(s, s.Enabled);
+                pgsEl.textContent = show(s, s.PgsDefaultEnabled);
             }, function () {
                 el.textContent = '当前状态：读不到。';
+                pgsEl.textContent = '当前状态：读不到。';
             });
         }
 
