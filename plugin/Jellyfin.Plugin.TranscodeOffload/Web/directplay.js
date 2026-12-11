@@ -3,9 +3,9 @@
  *
  * 由 File Transformation 注入 jellyfin-web 的 index.html（插件开关关着时不注入）。只做一件事：
  * 详情页的版本下拉框（.selectSource）渲染出多个版本后，用浏览器自己的解码能力生成一份精简 DeviceProfile，
- * 调一次 POST /Items/{id}/PlaybackInfo，由 Jellyfin 判定每个版本能不能直接播放；
+ * 调一次 POST /Items/{id}/PlaybackInfo，由 Jellyfin 判定每个版本能不能直接播放（探测只用 canPlayType，和 Web 播放档案同一套样本）；
  * 只有当前默认版本 SupportsDirectPlay=false、另一个版本为 true、且浏览器这边按和 jellyfin-web 12.4 一样的上限
- * （编码、profile、level、动态范围、隔行 / 非方形像素）核得过时，才把下拉框改成能直放的版本（原片优先于成品）
+ * （编码、profile、level、动态范围、位深、隔行 / 非方形像素）核得过时，才把下拉框改成能直放的版本（原片优先于成品）
  * 并派发一次 change（页面据此刷新音轨 / 字幕 / 续播按钮）。缺值、确认不了的候选一律不换。
  * 改选前先问插件开关（/TranscodeOffload/web/status），关了就不改：已经打开的页面在关开关后也会停手。
  * 用户手动改过下拉框（isTrusted 的 change）就不再动；重新进入详情页时按规则再跑一次。
@@ -51,26 +51,28 @@
     }
 
     /**
-     * 浏览器的视频解码上限，照 jellyfin-web 12.4 browserDeviceProfile.js 的探测写（canPlayType 用同样的样本串）。
-     * 宁可少报：拿不准的（H.264 High 10、杜比视界、HLG）一律不报。
-     * probe：{ video(mime) -> bool, audio(mime) -> bool, mse(mime) -> bool, hdr10: bool }。
+     * 浏览器的视频解码上限，逐条照 jellyfin-web 12.4 browserDeviceProfile.js 的通用浏览器分支写：
+     * **只用 <video>.canPlayType、同样的样本串**（Web 播放时就是这样判的；MSE isTypeSupported 不参与，
+     * 免得 MSE 说能而 Web 播放档案说不能）。宁可少报：拿不准的（H.264 High 10、杜比视界、HLG）一律不报。
+     * probe：{ video(mime) -> bool, audio(mime) -> bool, hdr10: bool }。
      */
     function probeLimits(probe) {
         function v(mime) {
-            return !!(probe && ((probe.video && probe.video(mime)) || (probe.mse && probe.mse(mime))));
+            return !!(probe && probe.video && probe.video(mime));
         }
         function a(mime) {
-            return !!(probe && ((probe.audio && probe.audio(mime)) || (probe.mse && probe.mse(mime))));
+            return !!(probe && probe.audio && probe.audio(mime));
         }
         var hdr10 = !!(probe && probe.hdr10);
         var hdrRanges = ['SDR', 'HDR10', 'HDR10Plus'];
         var video = {};
 
-        if (v('video/mp4; codecs="avc1.42E01E"') || v('video/mp4; codecs="avc1.640029"')) {
+        // canPlayH264
+        if (v('video/mp4; codecs="avc1.42E01E, mp4a.40.2"')) {
             var h264Level = 42;
             if (v('video/mp4; codecs="avc1.640833"')) { h264Level = 51; }
             if (v('video/mp4; codecs="avc1.640834"')) { h264Level = 52; }
-            video.h264 = { profiles: ['high', 'main', 'baseline', 'constrained baseline'], maxLevel: h264Level, ranges: ['SDR'] };
+            video.h264 = { profiles: ['high', 'main', 'baseline', 'constrained baseline'], maxLevel: h264Level, ranges: ['SDR'], maxBitDepth: 8 };
         }
 
         if (v('video/mp4; codecs="hvc1.1.L120"') || v('video/mp4; codecs="hev1.1.L120"')
@@ -83,23 +85,24 @@
             if (v('video/mp4; codecs="hvc1.2.4.L183"') || v('video/mp4; codecs="hev1.2.4.L183"')) { hevcLevel = 183; hevcProfiles = ['main', 'main 10']; }
             if (v('video/mp4; codecs="hvc1.2.4.L186"') || v('video/mp4; codecs="hev1.2.4.L186"')) { hevcLevel = 186; hevcProfiles = ['main', 'main 10']; }
             var main10 = hevcProfiles.indexOf('main 10') >= 0;
-            video.hevc = { profiles: hevcProfiles, maxLevel: hevcLevel, ranges: hdr10 && main10 ? hdrRanges : ['SDR'] };
+            video.hevc = { profiles: hevcProfiles, maxLevel: hevcLevel, ranges: hdr10 && main10 ? hdrRanges : ['SDR'], maxBitDepth: main10 ? 10 : 8 };
         }
 
-        if (v('video/mp4; codecs="av01.0.15M.08"')) {
+        // canPlayAv1：8 bit 和 10 bit 都要通过才算支持 AV1（level 5.3）
+        if (v('video/mp4; codecs="av01.0.15M.08"') && v('video/mp4; codecs="av01.0.15M.10"')) {
             var av1Level = 15;
             for (var lv = 16; lv <= 19; lv++) {
                 if (v('video/mp4; codecs="av01.0.' + lv + 'M.08"') && v('video/mp4; codecs="av01.0.' + lv + 'M.10"')) { av1Level = lv; }
             }
-            var av110 = v('video/mp4; codecs="av01.0.15M.10"');
-            video.av1 = { profiles: ['main'], maxLevel: av1Level, ranges: hdr10 && av110 ? hdrRanges : ['SDR'] };
+            video.av1 = { profiles: ['main'], maxLevel: av1Level, ranges: hdr10 ? hdrRanges : ['SDR'], maxBitDepth: 10 };
         }
 
-        if (v('video/webm; codecs="vp9"') || v('video/webm; codecs="vp09.00.10.08"')) {
-            video.vp9 = { ranges: hdr10 ? hdrRanges : ['SDR'] };
+        // Web 对 VP9 只限动态范围；这里再保守一点只认 8 bit（VP9 Profile 2 的 10 bit 不确认）
+        if (v('video/webm; codecs="vp9"')) {
+            video.vp9 = { ranges: hdr10 ? hdrRanges : ['SDR'], maxBitDepth: 8 };
         }
         if (v('video/webm; codecs="vp8"')) {
-            video.vp8 = { ranges: ['SDR'] };
+            video.vp8 = { ranges: ['SDR'], maxBitDepth: 8 };
         }
 
         var audioMp4 = [];
@@ -136,7 +139,7 @@
     }
 
     /**
-     * 浏览器这边再核一遍候选版本的视频流：编码、profile、level、动态范围都要**有值且在上限内**，不是隔行、不是非方形像素。
+     * 浏览器这边再核一遍候选版本的视频流：编码、profile、level、动态范围、位深都要**有值且在上限内**，不是隔行、不是非方形像素。
      * Jellyfin 对缺值的条件按「不要求」放行，这里缺值就当确认不了，不换。
      */
     function fitsLimits(source, limits) {
@@ -160,6 +163,9 @@
             }
         }
         if (c.profiles && c.profiles.indexOf(lower(vs.Profile)) < 0) {
+            return false;
+        }
+        if (typeof vs.BitDepth !== 'number' || !(vs.BitDepth > 0) || vs.BitDepth > c.maxBitDepth) {
             return false;
         }
         if (vs.IsInterlaced === true || vs.IsAnamorphic === true) {
@@ -235,8 +241,8 @@
         if (c.maxLevel) {
             conds.push({ Condition: 'LessThanEqual', Property: 'VideoLevel', Value: String(c.maxLevel), IsRequired: false });
         }
+        // 和 Web 桌面浏览器档案一致：只加隔行限制（非方形像素、位深只在浏览器侧复核候选时更严，不让服务端对默认版本判得比 Web 严）
         conds.push({ Condition: 'NotEquals', Property: 'IsInterlaced', Value: 'true', IsRequired: false });
-        conds.push({ Condition: 'NotEquals', Property: 'IsAnamorphic', Value: 'true', IsRequired: false });
         return conds;
     }
 
@@ -315,13 +321,6 @@
         return {
             video: function (m) { return can(el, m); },
             audio: function (m) { return can(au, m); },
-            mse: function (m) {
-                try {
-                    return !!(win.MediaSource && win.MediaSource.isTypeSupported && win.MediaSource.isTypeSupported(m));
-                } catch (e) {
-                    return false;
-                }
-            },
             hdr10: hdr || desktopChromium
         };
     }

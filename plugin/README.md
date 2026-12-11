@@ -183,12 +183,15 @@ Jellyfin 12.4 的 `POST /Items/{itemId}/PlaybackInfo` 先按客户端上报的 D
   没装就什么都不做；配置页显示检测 / 注册结果。改写回调每次请求都看开关，关着原样返回，开关切换不用重启。
 - 注入的是 `<script defer src="../TranscodeOffload/web/directplay.js">`，脚本由本插件的接口提供（不要求登录，脚本里没有配置和凭据）。
 - 脚本逻辑：详情页（`#/details?id=…`）的版本下拉框 `.selectSource` 有多个版本时：
-  1. 按 jellyfin-web 12.4 `browserDeviceProfile.js` 同样的 `canPlayType` 样本探测浏览器上限：H.264 profile / level（42 / 51 / 52）、
-     HEVC Main / Main 10 和 level（120 / 123 / 153 / 183 / 186）、AV1 level、VP9；动态范围只报 SDR，HDR10 要能解 10 bit 且支持 HDR10；
+  1. 逐条照 jellyfin-web 12.4 `browserDeviceProfile.js` 的通用浏览器分支探测，**只用 `<video>.canPlayType`、同样的样本串**
+     （Web 播放时就是这么判的；`MediaSource.isTypeSupported` 不参与，免得它说能而 Web 播放档案说不能）：
+     H.264（`avc1.42E01E, mp4a.40.2`）profile / level（42 / 51 / 52）、HEVC Main / Main 10 和 level（120 / 123 / 153 / 183 / 186）、
+     AV1（8 bit 和 10 bit 都通过才算支持）和 level、VP8 / VP9；动态范围只报 SDR，HDR10 要能解 10 bit 且支持 HDR10；
      从不报杜比视界 / HLG / H.264 High 10；
-  2. 带着同样条件（`VideoProfile`、`VideoLevel`、`VideoRangeType`、`IsInterlaced`、`IsAnamorphic`）的精简 DeviceProfile，
+  2. 带着和 Web 同名同值的条件（`VideoProfile`、`VideoLevel`、`VideoRangeType`、`IsInterlaced`）的精简 DeviceProfile，
      用页面的 `ApiClient` 调一次 `POST /Items/{id}/PlaybackInfo`，由 Jellyfin 判定 `SupportsDirectPlay`；
-  3. 浏览器这边再核一遍候选版本的视频流：编码、profile、level、动态范围都要**有值且在上限内**（Jellyfin 对缺值的条件放行，这里缺值就当确认不了）；
+  3. 浏览器这边再核一遍候选版本的视频流：编码、profile、level、动态范围、**位深**（H.264 / VP8 / VP9 8 bit；HEVC 有 Main 10 才到 10 bit；
+     AV1 10 bit）都要**有值且在上限内**，也不能是隔行或非方形像素（Jellyfin 对缺值的条件放行，这里缺值就当确认不了）；
   4. **只有**当前默认版本 `SupportsDirectPlay=false`、另一个版本被判能直放且第 3 步核得过时，才准备改（原片优先于成品）；
   5. 改之前先问一次插件开关 `GET /TranscodeOffload/web/status`（不用登录，只回 `{"Enabled": true|false}`，不缓存；出错当关），
      关着就不改——所以**关掉开关后，已经打开的网页标签页也立即停手**，不用刷新；
