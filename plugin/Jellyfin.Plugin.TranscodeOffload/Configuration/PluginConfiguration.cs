@@ -20,6 +20,12 @@ public class PluginConfiguration : BasePluginConfiguration
     /// <summary>挂版本时让成品当主版本（默认播放成品）。Owner 2026-12-10：合并后默认播放成品版本。</summary>
     public bool PreferOutputAsDefault { get; set; } = true;
 
+    /// <summary>
+    /// 播放时按客户端能力选版本（M-776）：被点的版本这台设备不能直接播放、同组里有能直放的版本时，把能直放的排到第一
+    /// （原片优先于成品）。和 <see cref="Enabled"/> 独立；默认关。
+    /// </summary>
+    public bool PreferDirectPlayVersion { get; set; }
+
     /// <summary>每次扫描最多新提交几部（服务端会排队；限一下避免一次塞几百个）。</summary>
     public int MaxSubmitPerRun { get; set; } = 20;
 

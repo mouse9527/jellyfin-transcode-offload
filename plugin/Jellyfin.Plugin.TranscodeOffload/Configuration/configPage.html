@@ -44,6 +44,13 @@
                     </label>
                     <div class="fieldDescription checkboxFieldDescription">挂版本时让成品当主版本。Jellyfin 已按文件名自己归组的条目，默认版本由 Jellyfin 决定。</div>
                 </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="PreferDirectPlayVersion" type="checkbox" is="emby-checkbox" />
+                        <span>播放时自动选能直接播放的版本</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription">点的版本这台设备不能直接播放、同一部片另一个版本能直接播放时，先播能直接播放的（原片优先于成品）。手动选了版本时不改。和上面的总开关独立，默认关。</div>
+                </div>
                 <div class="inputContainer">
                     <input is="emby-input" type="number" id="MaxSubmitPerRun" min="1" max="500" label="每次扫描最多提交" />
                 </div>
@@ -69,7 +76,7 @@
         var page = document.querySelector('#TranscodeOffloadConfigPage');
         var loaded = false;
         var fields = ['ServiceUrl', 'TokenEnvVar', 'TokenFile', 'MaxSubmitPerRun', 'MaxAttempts', 'ScanCooldownMinutes', 'RulesJson'];
-        var checks = ['Enabled', 'PreferOutputAsDefault'];
+        var checks = ['Enabled', 'PreferOutputAsDefault', 'PreferDirectPlayVersion'];
         var config = null;
 
         function load() {

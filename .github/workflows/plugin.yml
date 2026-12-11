@@ -62,3 +62,48 @@ jobs:
       - name: fake service log
         if: failure()
         run: cat "$RUNNER_TEMP/fake.log" || true
+
+  # M-776：真 Jellyfin 12.4 容器里验证插件的 PlaybackInfo 过滤器进了 MVC 管线、按客户端能力调整版本顺序
+  e2e-playbackinfo:
+    runs-on: ubuntu-latest
+    env:
+      JF_IMAGE: jellyfin/jellyfin:12.4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: build plugin
+        working-directory: plugin
+        run: dotnet publish Jellyfin.Plugin.TranscodeOffload -c Release -o "$RUNNER_TEMP/out"
+
+      - name: prepare config and test library
+        run: |
+          set -eux
+          root="$RUNNER_TEMP/jf"
+          movie="$root/media/Movies/E2E Movie (2020)"
+          mkdir -p "$root/config/plugins/TranscodeOffload" "$movie"
+          cp "$RUNNER_TEMP/out/Jellyfin.Plugin.TranscodeOffload.dll" plugin/meta.json "$root/config/plugins/TranscodeOffload/"
+          docker pull "$JF_IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$JF_IMAGE"
+          ff() {
+            docker run --rm --user "$(id -u):$(id -g)" --entrypoint /usr/lib/jellyfin-ffmpeg/ffmpeg \
+              -v "$root/media:/media" "$JF_IMAGE" -hide_banner -loglevel error -y "$@"
+          }
+          # 原片：mpeg4（测试设备放不了）；成品：按成品命名规则命名，内容是 h264（测试设备能放）
+          ff -f lavfi -i testsrc=size=320x240:rate=25 -t 5 -c:v mpeg4 "/media/Movies/E2E Movie (2020)/E2E Movie (2020).mkv"
+          ff -f lavfi -i testsrc=size=320x240:rate=25 -t 5 -c:v libx264 -pix_fmt yuv420p \
+            "/media/Movies/E2E Movie (2020)/E2E Movie (2020) - 1080p HEVC SDR.mp4"
+          ls -la "$movie"
+          docker run -d --name jf -p 8096:8096 -v "$root/config:/config" -v "$root/media:/media:ro" "$JF_IMAGE"
+
+      - name: e2e
+        run: python3 plugin/e2e/playbackinfo_e2e.py --url http://127.0.0.1:8096 --container jf
+
+      - name: jellyfin log
+        if: always()
+        run: |
+          docker logs jf 2>&1 | grep -n "TranscodeOffload\|Transcode Offload\|按客户端能力选版本\|PlaybackInfoFilter" || true
+          echo "----- tail -----"
+          docker logs jf 2>&1 | tail -n 200 || true
