@@ -1678,7 +1678,10 @@ def main(argv=None):
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    stop.wait()
+    # 不能无超时地 stop.wait()：信号被内核交给子线程时，Python 的处理函数要等主线程执行字节码才跑，
+    # 主线程一直阻塞在锁上就永远收不到（M-770）。每秒醒一次，处理函数最多晚约 1 秒。
+    while not stop.wait(1.0):
+        pass
     tow_api.log("收到退出信号")
     with worker.lock:
         worker.stopping = True
