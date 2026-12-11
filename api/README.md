@@ -70,6 +70,7 @@
 | `output_busy` | 任务失败：`.part` 正在被别的任务写 | 是 |
 | `no_space` | 任务失败：输出目录空间不够 | 是 |
 | `ffmpeg_failed` / `verify_failed` | 任务失败：编码失败 / 成品校验不过 | 是 |
+| `verify_color_gbr` / `verify_color_unknown` / `verify_color_mismatch` | 任务失败：成品色彩标记不对——矩阵是 GBR / 原色 unknown 或没有 / 原色、传递特性、矩阵和目标不一致（SDR 要 bt709 ×3，HDR10 要 bt2020、smpte2084、bt2020nc）。几种同时出现时按这个顺序取第一个；和 `verify_failed` 一样计失败次数 | 是 |
 | `stalled` | 任务失败：ffmpeg 进度长时间不动（看门狗判卡死，已停止） | 是 |
 | `thermal` / `preempted` | 任务失败：过热持续或到硬上限（worker 已停止任务，不暂停） / 被 mobile-mcp 抢占 | 是 |
 | `battery_low` / `device_stale` | 任务失败：电量到下限 / 设备读数过期（worker 已停止任务）；调度服务不计失败次数，但同一任务到上限次数就挂起 | 是 |
