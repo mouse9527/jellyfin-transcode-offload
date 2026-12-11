@@ -37,8 +37,8 @@ jobs:
           TOW_FAKE_TOKEN: ci-token
         run: dotnet test Jellyfin.Plugin.TranscodeOffload.Tests -c Release --logger "console;verbosity=normal"
 
-      - name: web script tests (M-776)
-        run: node --test plugin/web-tests/directplay.test.js
+      - name: web script tests (M-776, M-815)
+        run: node --test plugin/web-tests/directplay.test.js plugin/web-tests/pgsdefault.test.js
 
       - name: build plugin
         working-directory: plugin
@@ -129,6 +129,6 @@ jobs:
       - name: jellyfin log
         if: always()
         run: |
-          docker logs jf 2>&1 | grep -n "TranscodeOffload\|Transcode Offload\|按客户端能力选版本\|PlaybackInfoFilter\|网页选版本脚本\|FileTransformation" || true
+          docker logs jf 2>&1 | grep -n "TranscodeOffload\|Transcode Offload\|按客户端能力选版本\|PlaybackInfoFilter\|网页注入脚本\|FileTransformation" || true
           echo "----- tail -----"
           docker logs jf 2>&1 | tail -n 200 || true

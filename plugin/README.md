@@ -147,6 +147,7 @@
 | `PreferDirectPlayVersion` | `false` | 播放时按客户端能力选版本的总开关（见下一节），和 `Enabled` 独立 |
 | `PreferDirectPlayServerReorder` | `false` | 子开关：服务端重排，管 Android TV 等不带 `MediaSourceId` 的客户端 |
 | `PreferDirectPlayWebScript` | `false` | 子开关：网页注入脚本，需要 File Transformation |
+| `DefaultRenderPgsWebScript` | `true` | 网页默认打开「实验性 PGS 和 VobSub 字幕渲染」（见下文），独立开关，需要 File Transformation |
 | `MaxSubmitPerRun` | 20 | 每次扫描最多新提交几部 |
 | `MaxAttempts` | 2 | 插件层面最多提交几次（调度服务自己还会换手机重试） |
 | `ScanCooldownMinutes` | 60 | 等索引时触发扫库的最短间隔，0 = 不触发 |
@@ -214,6 +215,31 @@ Jellyfin 12.4 的 `POST /Items/{itemId}/PlaybackInfo` 先按客户端上报的 D
 **没验证**（开启前在临时实例上验）：浏览器里脚本实际改下拉框和起播的版本；Android TV 实际起播的版本；
 换版本后续播位置（12.4 里每个版本是独立条目，进度各记各的）。
 
+## 网页默认打开 PGS 字幕渲染（0.3.1.0，M-815）
+
+目标：网页放带 PGS 图形字幕的片子、打开字幕时，由浏览器自己画字幕，不要求服务端烧字幕（视频转码关着时烧字幕会直接失败）。
+
+- jellyfin-web 12.4 的「设置 → 字幕 → 实验性 PGS 和 VobSub 字幕渲染」只存在**浏览器的 localStorage** 里
+  （`appSettings`，键 `subtitlerenderpgs`，不带用户 Id，不同步到服务端；`subtitlesettings.js:80,110`、`appSettings.js:263-274`），
+  所以改服务端的用户显示偏好没用。播放前生成设备能力表时读它，值为 `"true"` 才声明能自己画 `pgssub`
+  （和 `.mks` 里的 `vobsub`）（`browserDeviceProfile.js:1613-1643`）。
+- 做法：开关 `DefaultRenderPgsWebScript`（**默认开**，和 `Enabled`、选版本开关都独立）开着时，经 File Transformation 往 `index.html`
+  的 `<head>` 最前面加 `<script defer src="../TranscodeOffload/web/pgsdefault.js">`（`Web/pgsdefault.js`）。
+  defer 脚本按文档顺序执行，它排在 jellyfin-web 自己的脚本之前，所以第一次播放前一定已经写好。
+- 脚本逻辑：这个浏览器没有标记 `tow-pgs-default-v1` 时，把 `subtitlerenderpgs` 写成 `"true"`，再写标记；有标记就什么都不做。
+  **只写一次**：用户以后自己关掉不会被改回；清掉浏览器数据（标记一起没了）后会再写一次。设置写成了、标记没写成（配额将满）时把设置恢复成原值（原来没有就删掉），
+  不会留下「改成开、却没标记」的状态。localStorage 不可用时什么也不做，不影响页面。
+- 脚本接口 `GET /TranscodeOffload/web/pgsdefault.js` 不要求登录、不缓存；开关关着时只回一段空注释，
+  所以浏览器拿着开关关掉之前的 `index.html` 也不会再写。
+- 不管 DVD 字幕：MKV 里的 `dvd_subtitle` 网页照样要求烧字幕（jellyfin-web 只对 `.mks` 里的 VobSub 声明能自己画）。
+  判定规则 `graphic_sub_codecs` 本版不改。
+- 回滚：配置页关掉这一项（不用重启，新打开的页面不再注入）；或者换回旧 DLL 并重启 Jellyfin。
+  **已经被写成「开」的浏览器不会自动变回去**，要变回去得用户自己在「设置 → 字幕」里关，或者另发一版脚本写成「关」（换标记 `-v2`）。
+- 风险：这是 jellyfin-web 的实验性渲染器，性能差的设备上 4K 叠 PGS 可能卡顿；第一次放某部片时服务端要先从原片里抽字幕轨
+  （只复制，不转码）；播放出错重试（`isRetry`）时网页不声明能画 PGS，会退回烧字幕。
+- **已验证 / 未验证**：Node 单测覆盖写入 / 标记 / 出错；CI e2e（真 Jellyfin 12.4 + File Transformation）覆盖注入位置、开关、脚本接口。
+  **没验证**：浏览器里实际起播带 PGS 字幕的片子（上线后实测）。
+
 ## 开发
 
 本机不编译不跑测试（Owner 2026-11-19），全部在 GitHub Actions：
@@ -222,7 +248,7 @@ Jellyfin 12.4 的 `POST /Items/{itemId}/PlaybackInfo` 先按客户端上报的 D
   链接日志核对（`LinkAuditTests`）、台账持久化（含链接日志）、HTTP 客户端、管理员提交 / 重试拿到锁后才看总开关（`OffloadEngineGateTests`）、
   调度服务挂起（`hold`）的兼容性和手机状态反序列化（`HoldCompatTests`）、按客户端能力选版本的排序规则（`DirectPlayOrderTests`）
   和 PlaybackInfo 过滤器的生效条件 / 异常兜底 / 注册进 MVC 全局过滤器（`PlaybackInfoFilterTests`）、
-  网页脚本注入 / 开关 / 向 File Transformation 注册（`WebScriptInjectorTests`）。
+  网页脚本注入（选版本 / 默认 PGS 渲染）/ 开关 / 向 File Transformation 注册（`WebScriptInjectorTests`）。
 - `web-tests/`：网页脚本纯函数的 Node 单测（`node --test plugin/web-tests/`），在 `build-test` 里跑。
 - `e2e-playbackinfo` job（矩阵：装 / 不装 File Transformation 12.4）：拉 `jellyfin/jellyfin:12.4`，装上本插件，
   用 jellyfin-ffmpeg 生成一部两版本的测试片，跑 `e2e/playbackinfo_e2e.py`：开关关时 Jellyfin 把放不了的原片钉第一（缺口复现）；
