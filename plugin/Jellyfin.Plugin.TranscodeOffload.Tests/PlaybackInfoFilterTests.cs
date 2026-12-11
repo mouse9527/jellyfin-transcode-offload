@@ -82,7 +82,7 @@ namespace Jellyfin.Plugin.TranscodeOffload.Tests
 
             var filter = new PlaybackInfoFilter(
                 NullLogger<PlaybackInfoFilter>.Instance,
-                () => new PluginConfiguration { PreferDirectPlayVersion = enabled });
+                () => new PluginConfiguration { PreferDirectPlayVersion = enabled, PreferDirectPlayServerReorder = enabled });
 
             await filter.OnActionExecutionAsync(executing, () => Task.FromResult(
                 new ActionExecutedContext(actionContext, new List<IFilterMetadata>(), new MediaInfoController())
@@ -110,7 +110,33 @@ namespace Jellyfin.Plugin.TranscodeOffload.Tests
         public async Task DisabledByDefault()
         {
             Assert.False(new PluginConfiguration().PreferDirectPlayVersion);
+            Assert.False(new PluginConfiguration().PreferDirectPlayServerReorder);
             Assert.Equal(new[] { "src", "out" }, await Run(Info(), Dto(), enabled: false));
+        }
+
+        [Fact]
+        public async Task NeedsBothMasterAndServerSubSwitch()
+        {
+            async Task<string[]> With(PluginConfiguration c)
+            {
+                var info = Info();
+                var descriptor = new ControllerActionDescriptor
+                {
+                    MethodInfo = typeof(MediaInfoController).GetMethod(nameof(MediaInfoController.GetPostedPlaybackInfo))!,
+                    ControllerTypeInfo = typeof(MediaInfoController).GetTypeInfo(),
+                };
+                var actionContext = new ActionContext(new DefaultHttpContext(), new RouteData(), descriptor);
+                var executing = new ActionExecutingContext(
+                    actionContext, new List<IFilterMetadata>(), new Dictionary<string, object?> { ["playbackInfoDto"] = Dto() }, new object());
+                await new PlaybackInfoFilter(NullLogger<PlaybackInfoFilter>.Instance, () => c).OnActionExecutionAsync(executing, () => Task.FromResult(
+                    new ActionExecutedContext(actionContext, new List<IFilterMetadata>(), new object()) { Result = new ObjectResult(info) }));
+                return info.MediaSources.Select(s => s.Id).ToArray();
+            }
+
+            Assert.Equal(new[] { "src", "out" }, await With(new PluginConfiguration { PreferDirectPlayVersion = true }));
+            Assert.Equal(new[] { "src", "out" }, await With(new PluginConfiguration { PreferDirectPlayServerReorder = true }));
+            Assert.Equal(new[] { "src", "out" }, await With(new PluginConfiguration { PreferDirectPlayVersion = true, PreferDirectPlayWebScript = true }));
+            Assert.Equal(new[] { "out", "src" }, await With(new PluginConfiguration { PreferDirectPlayVersion = true, PreferDirectPlayServerReorder = true }));
         }
 
         [Fact]
@@ -163,7 +189,7 @@ namespace Jellyfin.Plugin.TranscodeOffload.Tests
             var actionContext = new ActionContext(new DefaultHttpContext(), new RouteData(), descriptor);
             var executing = new ActionExecutingContext(
                 actionContext, new List<IFilterMetadata>(), new Dictionary<string, object?> { ["playbackInfoDto"] = Dto() }, new object());
-            var filter = new PlaybackInfoFilter(NullLogger<PlaybackInfoFilter>.Instance, () => new PluginConfiguration { PreferDirectPlayVersion = true });
+            var filter = new PlaybackInfoFilter(NullLogger<PlaybackInfoFilter>.Instance, () => new PluginConfiguration { PreferDirectPlayVersion = true, PreferDirectPlayServerReorder = true });
 
             await filter.OnActionExecutionAsync(executing, () => Task.FromResult(
                 new ActionExecutedContext(actionContext, new List<IFilterMetadata>(), new object()) { Result = new ObjectResult(info) }));

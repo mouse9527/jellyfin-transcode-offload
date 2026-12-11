@@ -16,8 +16,11 @@ namespace Jellyfin.Plugin.TranscodeOffload.Integration;
 /// <summary>
 /// 全局 MVC 动作过滤器（M-776）：只拦 <c>POST /Items/{itemId}/PlaybackInfo</c>（12.4 <c>MediaInfoController.GetPostedPlaybackInfo</c>），
 /// 在 Jellyfin 按 DeviceProfile 算完每个版本能不能直放、排好序之后，用 <see cref="DirectPlayOrder"/> 把能直放的版本调到第一位。
-/// 客户端（Web <c>playbackmanager.js</c>）没指定版本时播返回列表里第一个能直放的。
-/// <para>只在这些条件都满足时动手：配置 <see cref="PluginConfiguration.PreferDirectPlayVersion"/> 开着；请求没带 <c>MediaSourceId</c>
+/// 只对不带 <c>MediaSourceId</c>、取返回列表第一个版本的客户端有用（Android TV：<c>JellyfinMediaStreamResolver.kt</c>）；
+/// Jellyfin Web 12.4 详情页播放总带 <c>MediaSourceId</c>，且会优先选被点条目自己的版本（<c>playbackmanager.js:508-543</c>），
+/// 网页端由注入脚本（<see cref="WebScriptInjector"/>）负责。
+/// <para>只在这些条件都满足时动手：总开关 <see cref="PluginConfiguration.PreferDirectPlayVersion"/> 和子开关
+/// <see cref="PluginConfiguration.PreferDirectPlayServerReorder"/> 都开着；请求没带 <c>MediaSourceId</c>
 /// （带了就是用户手选，Jellyfin 也只返回这一个版本）；请求体带了 DeviceProfile；没要求自动打开直播流；返回没有错误码。</para>
 /// <para>过滤器自己出任何错都只记日志、原样返回 Jellyfin 的结果，不影响播放。12.4 之后接口形状变了也只是不生效。</para>
 /// </summary>
@@ -76,7 +79,7 @@ public sealed class PlaybackInfoFilter : IAsyncActionFilter
 
     private bool ShouldApply(ActionExecutingContext context)
     {
-        if (_config()?.PreferDirectPlayVersion != true || !IsPostedPlaybackInfo(context.ActionDescriptor))
+        if (!DirectPlaySwitches.ServerReorder(_config()) || !IsPostedPlaybackInfo(context.ActionDescriptor))
         {
             return false;
         }

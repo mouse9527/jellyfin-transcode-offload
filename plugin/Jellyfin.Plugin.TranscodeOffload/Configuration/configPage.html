@@ -47,9 +47,23 @@
                 <div class="checkboxContainer checkboxContainer-withDescription">
                     <label class="emby-checkbox-label">
                         <input id="PreferDirectPlayVersion" type="checkbox" is="emby-checkbox" />
-                        <span>播放时自动选能直接播放的版本</span>
+                        <span>播放时自动选能直接播放的版本（总开关）</span>
                     </label>
-                    <div class="fieldDescription checkboxFieldDescription">点的版本这台设备不能直接播放、同一部片另一个版本能直接播放时，先播能直接播放的（原片优先于成品）。手动选了版本时不改。和上面的总开关独立，默认关。</div>
+                    <div class="fieldDescription checkboxFieldDescription">点的版本这台设备不能直接播放、同一部片另一个版本能直接播放时，改用能直接播放的（原片优先于成品）。手动选了版本时不改。要再勾下面的子开关才生效；和最上面的「启用」独立，默认关。</div>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="PreferDirectPlayServerReorder" type="checkbox" is="emby-checkbox" />
+                        <span>└ 电视等客户端：服务端调整版本顺序</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription">只对播放时不指定版本的客户端（如 Android TV）有用；网页版播放总会指定版本，靠下一项。</div>
+                </div>
+                <div class="checkboxContainer checkboxContainer-withDescription">
+                    <label class="emby-checkbox-label">
+                        <input id="PreferDirectPlayWebScript" type="checkbox" is="emby-checkbox" />
+                        <span>└ 网页：详情页按浏览器能力改默认版本</span>
+                    </label>
+                    <div class="fieldDescription checkboxFieldDescription">需要先装 File Transformation 插件（经它往网页注入脚本）。<span id="webScriptStatus"></span></div>
                 </div>
                 <div class="inputContainer">
                     <input is="emby-input" type="number" id="MaxSubmitPerRun" min="1" max="500" label="每次扫描最多提交" />
@@ -76,7 +90,7 @@
         var page = document.querySelector('#TranscodeOffloadConfigPage');
         var loaded = false;
         var fields = ['ServiceUrl', 'TokenEnvVar', 'TokenFile', 'MaxSubmitPerRun', 'MaxAttempts', 'ScanCooldownMinutes', 'RulesJson'];
-        var checks = ['Enabled', 'PreferOutputAsDefault', 'PreferDirectPlayVersion'];
+        var checks = ['Enabled', 'PreferOutputAsDefault', 'PreferDirectPlayVersion', 'PreferDirectPlayServerReorder', 'PreferDirectPlayWebScript'];
         var config = null;
 
         function load() {
@@ -94,7 +108,23 @@
             });
         }
 
+        function loadWebScriptStatus() {
+            var el = page.querySelector('#webScriptStatus');
+            ApiClient.getJSON(ApiClient.getUrl('TranscodeOffload/WebScript')).then(function (s) {
+                if (!s.FileTransformationFound) {
+                    el.textContent = '当前状态：没检测到 File Transformation，网页端不会生效（装好后重启 Jellyfin）。';
+                } else if (!s.Registered) {
+                    el.textContent = '当前状态：检测到 File Transformation，但注册失败：' + (s.Error || '未知原因') + '。';
+                } else {
+                    el.textContent = '当前状态：已向 File Transformation 注册' + (s.Enabled ? '，正在注入。' : '；开关关着，不注入。');
+                }
+            }, function () {
+                el.textContent = '当前状态：读不到。';
+            });
+        }
+
         page.addEventListener('pageshow', load);
+        page.addEventListener('pageshow', loadWebScriptStatus);
 
         page.querySelector('#TranscodeOffloadConfigForm').addEventListener('submit', function (e) {
             e.preventDefault();
@@ -111,6 +141,7 @@
             Dashboard.showLoadingMsg();
             ApiClient.updatePluginConfiguration(pluginId, config).then(function (r) {
                 Dashboard.processPluginConfigurationUpdateResult(r);
+                loadWebScriptStatus();
             }, function () {
                 Dashboard.hideLoadingMsg();
                 Dashboard.alert('保存失败。');

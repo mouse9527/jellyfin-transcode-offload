@@ -139,7 +139,9 @@
 | `ServiceUrl` | `http://transcode-offload.media.svc:8080` | 转码服务地址（`.svc` 在 Jellyfin 的 NO_PROXY 里） |
 | `TokenEnvVar` / `TokenFile` | `TRANSCODE_OFFLOAD_TOKEN` / `/run/secrets/transcode-offload/caller-token` | 令牌来源，先环境变量后文件 |
 | `PreferOutputAsDefault` | `true` | 挂版本时成品当主版本 |
-| `PreferDirectPlayVersion` | `false` | 播放时按客户端能力选版本（见下一节），和 `Enabled` 独立 |
+| `PreferDirectPlayVersion` | `false` | 播放时按客户端能力选版本的总开关（见下一节），和 `Enabled` 独立 |
+| `PreferDirectPlayServerReorder` | `false` | 子开关：服务端重排，管 Android TV 等不带 `MediaSourceId` 的客户端 |
+| `PreferDirectPlayWebScript` | `false` | 子开关：网页注入脚本，需要 File Transformation |
 | `MaxSubmitPerRun` | 20 | 每次扫描最多新提交几部 |
 | `MaxAttempts` | 2 | 插件层面最多提交几次（调度服务自己还会换手机重试） |
 | `ScanCooldownMinutes` | 60 | 等索引时触发扫库的最短间隔，0 = 不触发 |
@@ -147,29 +149,53 @@
 
 ## 播放时按客户端能力选版本（0.3.0.0，M-776）
 
-Jellyfin 12.4 的 `POST /Items/{itemId}/PlaybackInfo` 先按客户端上报的 DeviceProfile 算出每个版本能不能直放，
-再 `SortMediaSources`：**被点的那个条目自己的版本永远排第一**（`MediaInfoHelper.cs:367-418`，为了保留它的续播状态），
-其后才按直放 / 直流排。于是「点的是原片、这台设备放不了、成品能直放」时，客户端拿到的第一个仍是原片。
-Web 客户端没指定版本时播返回列表里第一个能直放的（`playbackmanager.js`），所以只要把能直放的排到第一就会自动播它。
+目标：一部片有多个版本时，点播放自动用这台设备能直接播放的版本（都能直放时原片优先；都不能直放时不动）。
+总开关 `PreferDirectPlayVersion` + 两个子开关，**默认都关**，总开关和对应子开关都开才生效，两条路径互不依赖、各自失效各自退回现状。
 
-开了 `PreferDirectPlayVersion` 后，插件注册的全局 MVC 动作过滤器（`Integration/PlaybackInfoFilter.cs`）只拦这个接口，
-在 Jellyfin 排完序之后调整（规则在 `Core/DirectPlayOrder.cs`）：
+| 客户端 | 子开关 | 做法 |
+|---|---|---|
+| Android TV 等**播放时不带 `MediaSourceId`** 的客户端 | `PreferDirectPlayServerReorder` | 服务端重排 `POST /Items/{id}/PlaybackInfo` 的版本顺序（`Integration/PlaybackInfoFilter.cs`） |
+| 网页（jellyfin-web 12.4） | `PreferDirectPlayWebScript` | 经 File Transformation 注入脚本，详情页改版本下拉框默认值（`Web/directplay.js`） |
+
+### 电视等客户端：服务端重排
+
+Jellyfin 12.4 的 `POST /Items/{itemId}/PlaybackInfo` 先按客户端上报的 DeviceProfile 算出每个版本能不能直放，
+再 `SortMediaSources`：**被点的那个条目自己的版本永远排第一**（`MediaInfoHelper.cs:367-418`）。Android TV
+（`jellyfin-androidtv` `JellyfinMediaStreamResolver.kt`）不带 `MediaSourceId`、取返回列表里第一个版本，所以把能直放的排到第一就会播它。
+插件注册的全局 MVC 动作过滤器只拦这个接口，在 Jellyfin 排完序之后调整（规则在 `Core/DirectPlayOrder.cs`）：
 
 | 情况 | 结果 |
 |---|---|
 | 排第一的版本能直放 | 不动 |
-| 都不能直放 | 不动（交给 Jellyfin 原来的直流 / 转码顺序） |
+| 都不能直放 | 不动 |
 | 第一个不能直放，后面有能直放的 | 能直放的排前面，**原片优先于成品**（成品按命名规则 `<名> - <分辨率>p HEVC <HDR10\|SDR>` 识别），其余保持原顺序 |
 
 不生效的情况：请求带了 `MediaSourceId`（用户手选，Jellyfin 也只回这一个版本）；请求体没带 DeviceProfile；`AutoOpenLiveStream`；
 返回有错误码。过滤器自己出错只记日志，原样返回 Jellyfin 的结果。每次调整记一条 Information 日志「按客户端能力选版本：…」。
 
-和「默认播放成品」的关系：默认播放成品时被点的就是成品，成品能直放就不动；Jellyfin 按文件名归组、原片当主版本（`default_is_source`）
-的片子，原片能直放时不动，放不了而成品能放时才先播成品。
+**对网页不起作用**：jellyfin-web 12.4 详情页的播放按钮总带下拉框选中的 `mediaSourceId`（`itemDetails/index.js:1963-1970`），
+而且 `getOptimalMediaSource` 只要被点条目自己的版本能直放 / 直流 / 转码就选它（`playbackmanager.js:508-543`）。网页靠下一节的脚本。
 
-**未验证 / 风险**（开启前在临时实例上验）：Android TV 等原生客户端是否按返回顺序选；被点条目之外的版本排第一时续播位置记在哪个版本上；
-Web 详情页版本下拉是否默认带 `MediaSourceId`（带的话这条路径不生效）。CI 的 `e2e-playbackinfo` 用真 Jellyfin 12.4 容器验证了
-过滤器进了 MVC 管线和上面的排序（API 层面），不代表客户端行为。
+### 网页：注入脚本改详情页默认版本
+
+- 依赖 **File Transformation** 插件（`IAmParadox27/jellyfin-plugin-file-transformation`，12.4 用发布件 `Release-12.4.0.zip`）。
+  本插件启动时检测它：装了就按它 README 的反射接口注册一条 `index.html` 改写（`Integration/WebScriptInjector.cs`），
+  没装就什么都不做；配置页显示检测 / 注册结果。改写回调每次请求都看开关，关着原样返回，开关切换不用重启。
+- 注入的是 `<script defer src="../TranscodeOffload/web/directplay.js">`，脚本由本插件的接口提供（不要求登录，脚本里没有配置和凭据）。
+- 脚本逻辑：详情页（`#/details?id=…`）的版本下拉框 `.selectSource` 有多个版本时，用 `canPlayType` / `MediaSource.isTypeSupported`
+  生成精简 DeviceProfile（只报浏览器明确能解的编码；HEVC HDR10 要 Main10 且支持 HDR10；从不报杜比视界 / HLG），
+  用页面的 `ApiClient` 调一次 `POST /Items/{id}/PlaybackInfo`，由 Jellyfin 判定；**只有**当前默认版本 `SupportsDirectPlay=false`、
+  另一个版本为 `true` 时，才把下拉框改成那个版本（原片优先于成品）并派发一次 `change`（页面据此刷新音轨 / 字幕 / 续播按钮）。
+  用户手动改过下拉框（`isTrusted` 的 `change`）就不再动；重新进入详情页时再按规则跑一次。全程 `try/catch`，出错什么也不做。
+- 精简 profile 和网页真正播放时用的不完全一样（码率、字幕等限制），宁可少报：少报最坏是不换版本，不会换到放不了的版本。
+
+和「默认播放成品」的关系：默认播放成品时被点的就是成品，成品能直放就不动；Jellyfin 按文件名归组、原片当主版本（`default_is_source`）
+的片子，原片能直放时不动，放不了而成品能放时才改用成品。
+
+**已验证 / 未验证**：CI 的 `e2e-playbackinfo` 用真 Jellyfin 12.4 容器验证了服务端重排（API 层面）；装 File Transformation 12.4 时
+验证了检测、注册、`index.html` 按开关注入 / 不注入、脚本可取；不装时验证了不注册。脚本的判断逻辑有 Node 单测（`web-tests/`）。
+**没验证**（开启前在临时实例上验）：浏览器里脚本实际改下拉框和起播的版本；Android TV 实际起播的版本；
+换版本后续播位置（12.4 里每个版本是独立条目，进度各记各的）。
 
 ## 开发
 
@@ -178,10 +204,12 @@ Web 详情页版本下拉是否默认带 `MediaSourceId`（带的话这条路径
 - `Jellyfin.Plugin.TranscodeOffload.Tests`：规则判定、规格和文件名、台账状态机、成品校验、版本链接决策（含默认播放）、
   链接日志核对（`LinkAuditTests`）、台账持久化（含链接日志）、HTTP 客户端、管理员提交 / 重试拿到锁后才看总开关（`OffloadEngineGateTests`）、
   调度服务挂起（`hold`）的兼容性和手机状态反序列化（`HoldCompatTests`）、按客户端能力选版本的排序规则（`DirectPlayOrderTests`）
-  和 PlaybackInfo 过滤器的生效条件 / 异常兜底 / 注册进 MVC 全局过滤器（`PlaybackInfoFilterTests`）。
-- `e2e-playbackinfo` job：拉 `jellyfin/jellyfin:12.4`，装上本插件，用 jellyfin-ffmpeg 生成一部两版本的测试片，
-  跑 `e2e/playbackinfo_e2e.py`：开关关时 Jellyfin 把放不了的原片钉第一（缺口复现）；开关开时成品排第一、都能放原片第一、
-  都不能放不变、带 `MediaSourceId` 不改；关回去恢复。
+  和 PlaybackInfo 过滤器的生效条件 / 异常兜底 / 注册进 MVC 全局过滤器（`PlaybackInfoFilterTests`）、
+  网页脚本注入 / 开关 / 向 File Transformation 注册（`WebScriptInjectorTests`）。
+- `web-tests/`：网页脚本纯函数的 Node 单测（`node --test plugin/web-tests/`），在 `build-test` 里跑。
+- `e2e-playbackinfo` job（矩阵：装 / 不装 File Transformation 12.4）：拉 `jellyfin/jellyfin:12.4`，装上本插件，
+  用 jellyfin-ffmpeg 生成一部两版本的测试片，跑 `e2e/playbackinfo_e2e.py`：开关关时 Jellyfin 把放不了的原片钉第一（缺口复现）；
+  服务端开关开时成品排第一、都能放原片第一、都不能放不变、带 `MediaSourceId` 不改；关回去恢复；网页脚本注入按开关生效。
 - `FakeBackendContractTests`：CI 先起 `python/fake_backend.py`（按 `api/openapi.json` 校验请求），
   插件的 HTTP 客户端和状态机对它跑一遍提交 / 幂等 / 冲突 / 422 / 401 / 取消 / 跑完。
 

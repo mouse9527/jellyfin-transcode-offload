@@ -4,7 +4,9 @@
 1. 插件能把全局动作过滤器加进 Jellyfin 的 MVC 管线（PlaybackInfo 的返回顺序真的变了）；
 2. 前提成立：开关关着时，被点的原片这台设备放不了，Jellyfin 仍把它钉在第一位；
 3. 开关开着时：只有成品能直放 → 成品第一；都能直放 → 原片第一；都不能 → 顺序不变；带 MediaSourceId → 只回这一个；
-4. 开关关回去立即恢复 Jellyfin 原行为。
+4. 开关关回去立即恢复 Jellyfin 原行为；
+5. （--file-transformation）装了 File Transformation 12.4 时：插件检测到并注册成功；只有总开关 + 网页子开关都开时
+   /web/index.html 才注入一次脚本，关掉立即不注入；没装时报告未检测到；脚本匿名可取。
 
 片库由 workflow 事先用容器里的 jellyfin-ffmpeg 生成：
   /media/Movies/E2E Movie (2020)/E2E Movie (2020).mkv                  原片，mpeg4（测试设备放不了）
@@ -20,6 +22,7 @@ import urllib.error
 import urllib.request
 
 PLUGIN_ID = "e8ecaa6d-c322-471d-a34b-49e9b8092548"
+MARKER = 'data-transcode-offload="directplay"'
 CLIENT = 'MediaBrowser Client="m776-e2e", Device="ci", DeviceId="m776-e2e-1", Version="1.0"'
 
 TRANSCODE = [{"Container": "ts", "Type": "Video", "VideoCodec": "h264", "AudioCodec": "aac",
@@ -88,6 +91,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8096")
     ap.add_argument("--container", default="", help="docker 容器名：给了就检查日志里有过滤器的记录")
+    ap.add_argument("--file-transformation", action="store_true", help="容器里装了 File Transformation：验证网页脚本注入")
     a = ap.parse_args()
     api = Api(a.url)
 
@@ -141,17 +145,29 @@ def main():
         check(r.get("ErrorCode") is None, "PlaybackInfo 没有错误码", r)
         return r["MediaSources"]
 
-    def set_switch(on):
+    def set_switches(**values):
         cfg = api.call("GET", f"/Plugins/{PLUGIN_ID}/Configuration")
-        check("PreferDirectPlayVersion" in cfg, "插件配置里有 PreferDirectPlayVersion", cfg)
-        cfg["PreferDirectPlayVersion"] = on
+        for k, v in values.items():
+            check(k in cfg, f"插件配置里有 {k}", cfg)
+            cfg[k] = v
         api.call("POST", f"/Plugins/{PLUGIN_ID}/Configuration", cfg)
-        check(api.call("GET", f"/Plugins/{PLUGIN_ID}/Configuration")["PreferDirectPlayVersion"] is on,
-              f"开关已设为 {on}")
+        now = api.call("GET", f"/Plugins/{PLUGIN_ID}/Configuration")
+        check(all(now[k] is v for k, v in values.items()), f"开关已设为 {values}", now)
+
+    def set_switch(on):
+        # 服务端重排 = 总开关 + 服务端子开关
+        set_switches(PreferDirectPlayVersion=on, PreferDirectPlayServerReorder=on)
+
+    def index_html():
+        # 和浏览器一样取 /web/（File Transformation 只改写 /web/ 下的文件）
+        req = urllib.request.Request(api.base + "/web/index.html", headers={"Accept-Encoding": "identity"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read().decode("utf-8", "replace")
 
     # 1. 默认关：前提——原片放不了、成品能放，Jellyfin 仍把被点的原片排第一
     cfg = api.call("GET", f"/Plugins/{PLUGIN_ID}/Configuration")
-    check(cfg.get("PreferDirectPlayVersion") is False, "开关默认关", cfg)
+    check(cfg.get("PreferDirectPlayVersion") is False and cfg.get("PreferDirectPlayServerReorder") is False
+          and cfg.get("PreferDirectPlayWebScript") is False, "总开关和两个子开关默认都关", cfg)
     s = playback([MP4_H264])
     by_id = {x["Id"]: x for x in s}
     check(by_id[src_id]["SupportsDirectPlay"] is False and by_id[out_id]["SupportsDirectPlay"] is True,
@@ -176,6 +192,33 @@ def main():
     set_switch(False)
     s = playback([MP4_H264])
     check(s[0]["Id"] == src_id, "开关关回去：恢复 Jellyfin 原顺序", summary(s))
+
+    # 4. 网页端：File Transformation 注入脚本
+    if a.file_transformation:
+        st = api.call("GET", "/TranscodeOffload/WebScript")
+        check(st.get("FileTransformationFound") is True and st.get("Registered") is True and not st.get("Error"),
+              "检测到 File Transformation 并已注册 index.html 改写", st)
+        check(MARKER not in index_html(), "网页子开关关着：index.html 没有注入脚本")
+        set_switches(PreferDirectPlayVersion=True, PreferDirectPlayWebScript=False, PreferDirectPlayServerReorder=True)
+        check(MARKER not in index_html(), "只开总开关和服务端子开关：index.html 仍不注入")
+        set_switches(PreferDirectPlayWebScript=True)
+        html = index_html()
+        check(MARKER in html and html.count(MARKER) == 1 and html.index(MARKER) < html.rindex("</body>"),
+              "总开关 + 网页子开关都开：index.html 在 </body> 前注入了一次脚本")
+        set_switches(PreferDirectPlayVersion=False)
+        check(MARKER not in index_html(), "总开关关掉：立即不再注入（不用重启）")
+        set_switches(PreferDirectPlayVersion=False, PreferDirectPlayWebScript=False, PreferDirectPlayServerReorder=False)
+    else:
+        st = api.call("GET", "/TranscodeOffload/WebScript")
+        check(st.get("FileTransformationFound") is False and st.get("Registered") is False,
+              "没装 File Transformation：报告未检测到、不注册", st)
+
+    # 脚本本身不要求登录就能取到（index.html 在登录前加载它）
+    req = urllib.request.Request(api.base + "/TranscodeOffload/web/directplay.js")
+    with urllib.request.urlopen(req, timeout=30) as r:
+        js = r.read().decode("utf-8")
+        ctype = r.headers.get("Content-Type", "")
+    check("pickDirectPlaySource" in js and "javascript" in ctype, f"匿名取脚本 200（{ctype}）")
 
     if a.container:
         logs = subprocess.run(["docker", "logs", a.container], capture_output=True, text=True, errors="replace")

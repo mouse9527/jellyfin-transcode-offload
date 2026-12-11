@@ -31,6 +31,7 @@
     <None Remove="Configuration\queuePage.html" />
     <EmbeddedResource Include="Configuration\configPage.html" />
     <EmbeddedResource Include="Configuration\queuePage.html" />
+    <EmbeddedResource Include="Web\directplay.js" />
   </ItemGroup>
 
   <ItemGroup>

@@ -37,6 +37,9 @@ jobs:
           TOW_FAKE_TOKEN: ci-token
         run: dotnet test Jellyfin.Plugin.TranscodeOffload.Tests -c Release --logger "console;verbosity=normal"
 
+      - name: web script tests (M-776)
+        run: node --test plugin/web-tests/
+
       - name: build plugin
         working-directory: plugin
         run: dotnet publish Jellyfin.Plugin.TranscodeOffload -c Release -o "$RUNNER_TEMP/out"
@@ -64,10 +67,18 @@ jobs:
         run: cat "$RUNNER_TEMP/fake.log" || true
 
   # M-776：真 Jellyfin 12.4 容器里验证插件的 PlaybackInfo 过滤器进了 MVC 管线、按客户端能力调整版本顺序
+  # 网页端：装 File Transformation 3.0.3.0 的 Release-12.4.0 时验证 index.html 注入；不装时验证不注册
   e2e-playbackinfo:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        file_transformation: [true, false]
+    name: e2e-playbackinfo (file-transformation=${{ matrix.file_transformation }})
     env:
       JF_IMAGE: jellyfin/jellyfin:12.4
+      FT_RELEASE: "3.0.3.0"
+      FT_ASSET: Release-12.4.0.zip
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -96,14 +107,28 @@ jobs:
           ff -f lavfi -i testsrc=size=320x240:rate=25 -t 5 -c:v libx264 -pix_fmt yuv420p \
             "/media/Movies/E2E Movie (2020)/E2E Movie (2020) - 1080p HEVC SDR.mp4"
           ls -la "$movie"
+          if [ "${{ matrix.file_transformation }}" = "true" ]; then
+            ft="$root/config/plugins/FileTransformation_${FT_RELEASE}"
+            mkdir -p "$ft"
+            curl -fsSL -o "$RUNNER_TEMP/ft.zip" \
+              "https://github.com/IAmParadox27/jellyfin-plugin-file-transformation/releases/download/${FT_RELEASE}/${FT_ASSET}"
+            sha256sum "$RUNNER_TEMP/ft.zip"
+            unzip -o "$RUNNER_TEMP/ft.zip" -d "$ft"
+            # 发布包里没有 meta.json，补一份让 Jellyfin 按 12.4 插件加载
+            printf '%s' '{"category":"General","guid":"5e87cc92-571a-4d8d-8d98-d2d4147f9f90","name":"File Transformation","version":"'"$FT_RELEASE"'","targetAbi":"12.4.0.0","status":"Active","autoUpdate":false,"assemblies":["Jellyfin.Plugin.FileTransformation.dll"]}' > "$ft/meta.json"
+            ls -la "$ft"
+          fi
           docker run -d --name jf -p 8096:8096 -v "$root/config:/config" -v "$root/media:/media:ro" "$JF_IMAGE"
 
       - name: e2e
-        run: python3 plugin/e2e/playbackinfo_e2e.py --url http://127.0.0.1:8096 --container jf
+        run: |
+          args="--url http://127.0.0.1:8096 --container jf"
+          if [ "${{ matrix.file_transformation }}" = "true" ]; then args="$args --file-transformation"; fi
+          python3 plugin/e2e/playbackinfo_e2e.py $args
 
       - name: jellyfin log
         if: always()
         run: |
-          docker logs jf 2>&1 | grep -n "TranscodeOffload\|Transcode Offload\|按客户端能力选版本\|PlaybackInfoFilter" || true
+          docker logs jf 2>&1 | grep -n "TranscodeOffload\|Transcode Offload\|按客户端能力选版本\|PlaybackInfoFilter\|网页选版本脚本\|FileTransformation" || true
           echo "----- tail -----"
           docker logs jf 2>&1 | tail -n 200 || true
