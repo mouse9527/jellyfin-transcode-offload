@@ -9,6 +9,8 @@
  * 位置在 <head> 的最前面、带 defer：在 jellyfin-web 自己的脚本之前执行，所以一定赶在第一次播放之前。
  * 只做一件事：这个浏览器第一次遇到时（没有标记 tow-pgs-default-v1），把 subtitlerenderpgs 写成 "true"，再写标记；
  * 有标记就什么都不做——用户以后自己在「设置 → 字幕」里关掉，不会被改回去。
+ * 设置写成功、标记没写成（比如配额将满：把 "false" 改成更短的 "true" 能成，再加标记超额）时，把设置恢复成原值
+ * （原来没有这个键就删掉），不留下「已改成开、却没有标记」的状态——否则用户关掉后刷新又会被改回。
  * 全程 try/catch：localStorage 不可用（隐私模式、配额满）时什么也不做，下次打开页面再试，不影响页面。
  *
  * 纯函数 applyDefault 在 Node 里有单测（plugin/web-tests/pgsdefault.test.js），在 Node 里加载时只导出、不启动。
@@ -37,21 +39,41 @@
     /**
      * 只在没有标记时写一次默认值。返回：
      * 'set'（写了）、'already'（有标记，不动）、'unavailable'（没有 localStorage 或读写出错，没写标记，下次再试）。
-     * 先写设置、成功后再写标记：设置没写成就不留标记。
+     * 先写设置、成功后再写标记：设置没写成就不留标记；标记没写成就把设置恢复成原值（原来没有就删掉）。
      */
     function applyDefault(storage) {
         try {
-            if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function') {
+            if (!storage || typeof storage.getItem !== 'function' || typeof storage.setItem !== 'function' ||
+                typeof storage.removeItem !== 'function') {
                 return 'unavailable';
             }
             if (storage.getItem(MARKER_KEY) !== null) {
                 return 'already';
             }
+            var original = storage.getItem(SETTING_KEY);
             storage.setItem(SETTING_KEY, 'true');
-            storage.setItem(MARKER_KEY, '1');
+            try {
+                storage.setItem(MARKER_KEY, '1');
+            } catch (e) {
+                restoreSetting(storage, original);
+                return 'unavailable';
+            }
             return 'set';
         } catch (e) {
             return 'unavailable';
+        }
+    }
+
+    /** 标记写失败时把设置恢复成写之前的样子：原来没有这个键就删掉，否则写回原值。恢复本身出错也不抛。 */
+    function restoreSetting(storage, original) {
+        try {
+            if (original === null) {
+                storage.removeItem(SETTING_KEY);
+            } else {
+                storage.setItem(SETTING_KEY, original);
+            }
+        } catch (e) {
+            // 恢复不了也不影响页面
         }
     }
 

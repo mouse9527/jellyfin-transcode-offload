@@ -221,7 +221,7 @@ def main():
         at = html.find(PGS_TAG_START)
         head_end = html.lower().find("</head>")
         check(at >= 0 and head_end >= 0 and at < head_end, f"{what}：默认 PGS 渲染脚本在 <head> 里")
-        check(html.find("<script") == at, f"{what}：默认 PGS 渲染脚本排在页面所有脚本之前（jellyfin-web 自己的脚本之后才执行）")
+        check(html.find("<script") == at, f"{what}：默认 PGS 渲染脚本排在页面所有脚本之前（defer 按顺序执行，先于 jellyfin-web 自己的脚本）")
 
     # 4. 网页端：File Transformation 注入脚本
     if a.file_transformation:

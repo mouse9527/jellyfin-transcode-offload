@@ -11,6 +11,21 @@ function memoryStorage(init = {}) {
     map: m,
     getItem: (k) => (m.has(k) ? m.get(k) : null),
     setItem: (k, v) => { m.set(k, String(v)); },
+    removeItem: (k) => { m.delete(k); },
+  };
+}
+
+// 只有写标记会抛 QuotaExceededError 的存储（模拟配额将满：改设置成功、加标记超额）
+function markerQuotaStorage(init = {}) {
+  const s = memoryStorage(init);
+  return {
+    map: s.map,
+    getItem: s.getItem,
+    removeItem: s.removeItem,
+    setItem: (k, v) => {
+      if (k === 'tow-pgs-default-v1') throw new Error('QuotaExceededError');
+      s.setItem(k, v);
+    },
   };
 }
 
@@ -58,6 +73,7 @@ test('没有 localStorage 或不是存储对象：什么也不做', () => {
   assert.equal(pgs.applyDefault(null), 'unavailable');
   assert.equal(pgs.applyDefault(undefined), 'unavailable');
   assert.equal(pgs.applyDefault({}), 'unavailable');
+  assert.equal(pgs.applyDefault({ getItem: () => null, setItem: () => {} }), 'unavailable'); // 缺 removeItem
 });
 
 test('读写抛错（隐私模式、配额满）：不抛出；设置没写成就不留标记，下次再试', () => {
@@ -65,9 +81,37 @@ test('读写抛错（隐私模式、配额满）：不抛出；设置没写成�
   assert.equal(pgs.applyDefault(throwingGet), 'unavailable');
 
   const s = memoryStorage();
-  const quota = { getItem: s.getItem, setItem: () => { throw new Error('QuotaExceededError'); } };
+  const quota = { getItem: s.getItem, removeItem: s.removeItem, setItem: () => { throw new Error('QuotaExceededError'); } };
   assert.equal(pgs.applyDefault(quota), 'unavailable');
   assert.equal(s.getItem('tow-pgs-default-v1'), null);
+});
+
+test('设置写成功、标记写失败：原来是 "false" 就恢复成 "false"，不留标记', () => {
+  const s = markerQuotaStorage({ subtitlerenderpgs: 'false' });
+  assert.equal(pgs.applyDefault(s), 'unavailable');
+  assert.equal(s.getItem('subtitlerenderpgs'), 'false');
+  assert.equal(s.getItem('tow-pgs-default-v1'), null);
+});
+
+test('设置写成功、标记写失败：原来没有这个键就删掉', () => {
+  const s = markerQuotaStorage();
+  assert.equal(pgs.applyDefault(s), 'unavailable');
+  assert.equal(s.map.has('subtitlerenderpgs'), false);
+  assert.equal(s.getItem('tow-pgs-default-v1'), null);
+});
+
+test('标记写失败后恢复也出错：不抛出', () => {
+  const s = memoryStorage({ subtitlerenderpgs: 'false' });
+  const bad = {
+    getItem: s.getItem,
+    removeItem: () => { throw new Error('x'); },
+    setItem: (k, v) => {
+      if (k === 'tow-pgs-default-v1' || v === 'false') throw new Error('QuotaExceededError');
+      s.setItem(k, v);
+    },
+  };
+  assert.equal(pgs.applyDefault(bad), 'unavailable');
+  assert.equal(pgs.applyDefault(markerQuotaStorage()), 'unavailable');
 });
 
 test('start：写 window.localStorage；访问 localStorage 本身抛错、没有 window 都不抛', () => {

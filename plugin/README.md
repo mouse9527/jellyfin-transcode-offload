@@ -227,7 +227,8 @@ Jellyfin 12.4 的 `POST /Items/{itemId}/PlaybackInfo` 先按客户端上报的 D
   的 `<head>` 最前面加 `<script defer src="../TranscodeOffload/web/pgsdefault.js">`（`Web/pgsdefault.js`）。
   defer 脚本按文档顺序执行，它排在 jellyfin-web 自己的脚本之前，所以第一次播放前一定已经写好。
 - 脚本逻辑：这个浏览器没有标记 `tow-pgs-default-v1` 时，把 `subtitlerenderpgs` 写成 `"true"`，再写标记；有标记就什么都不做。
-  **只写一次**：用户以后自己关掉不会被改回；清掉浏览器数据（标记一起没了）后会再写一次。localStorage 不可用时什么也不做，不影响页面。
+  **只写一次**：用户以后自己关掉不会被改回；清掉浏览器数据（标记一起没了）后会再写一次。设置写成了、标记没写成（配额将满）时把设置恢复成原值（原来没有就删掉），
+  不会留下「改成开、却没标记」的状态。localStorage 不可用时什么也不做，不影响页面。
 - 脚本接口 `GET /TranscodeOffload/web/pgsdefault.js` 不要求登录、不缓存；开关关着时只回一段空注释，
   所以浏览器拿着开关关掉之前的 `index.html` 也不会再写。
 - 不管 DVD 字幕：MKV 里的 `dvd_subtitle` 网页照样要求烧字幕（jellyfin-web 只对 `.mks` 里的 VobSub 声明能自己画）。
