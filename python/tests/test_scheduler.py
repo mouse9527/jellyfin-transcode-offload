@@ -412,6 +412,26 @@ class ThermalLoop(unittest.TestCase):
         self.env.client.cancel("hot-2")
 
 
+class RequeueClearsProgress(unittest.TestCase):
+    """中止后重新排队（M-811）：不续转，排队时不能还带着上次那一刻的进度。"""
+
+    def setUp(self):
+        # 转一次要 1.5 秒，调度服务能先读到中途的进度；退避 60 秒，让任务停在排队里
+        self.env = sf.Env(n_workers=1, run_s=1.5, retry_backoff_s=60, max_thermal_stops=3)
+
+    def tearDown(self):
+        self.env.cleanup()
+
+    def test_progress_cleared_on_requeue(self):
+        self.env.fakes["phone-a"].fail_next = ("thermal", True)
+        self.env.client.submit(sf.request("rq-1", name="Requeue (2020)"))
+        running = self.env.wait("rq-1", lambda j: j["state"] == "running" and j["progress"]["percent"] is not None)
+        self.assertGreater(running["progress"]["percent"], 0)
+        job = self.env.wait("rq-1", lambda j: j["state"] == "queued" and (j["error"] or {}).get("code") == "thermal")
+        self.assertEqual(job["progress"], {"percent": None, "speed": None, "out_time_s": None, "eta_s": None}, job)
+        self.env.client.cancel("rq-1")
+
+
 class Paused(unittest.TestCase):
     def setUp(self):
         self.env = sf.Env(paused=True)

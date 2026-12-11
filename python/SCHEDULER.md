@@ -159,6 +159,7 @@ drain 挡不住的：直接 `kubectl exec` 进调度服务改库、或手动往 
 
 - 进入：同一任务被 worker 以 `battery_low` / `device_stale` 中止，累计到 `max_power_aborts` 次。记在 `holds` 表，`jobs.state` 仍是 `queued`。
 - 对外：`GET /v1/jobs/{id}` 是 `state: "queued"` 加 `hold: {reason, since, stops}`；`error` 里是上次中止的原因。v1 的状态枚举没变，0.1.0.0 插件按排队处理。
+- 中止后重新排队（过热、电源、换机重试）不续转，重派时从 0% 开始；重新排队那一刻就把 `progress` 清成空的，排队中不带上次的进度（M-811）。
 - 派单跳过挂起的任务；挂起不算 running，不影响 drain 的 `idle` / `drained`（`DrainStatus.held` 只报告）。
 - `GET /v1/admin/holds` 列出挂起的任务（id、原因、起始时间、次数、成品名）；`DELETE /v1/admin/holds/{id}` 放回：去掉挂起、中止次数清零、回到正常排序。
   调用方 `DELETE /v1/jobs/{id}` 取消挂起的任务时挂起一起去掉。

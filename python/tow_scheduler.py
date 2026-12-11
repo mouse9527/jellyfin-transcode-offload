@@ -989,9 +989,11 @@ class Scheduler:
         excluded = json.loads(r["excluded"] or "[]")
         if r["assigned_to"] and r["assigned_to"] not in excluded:
             excluded.append(r["assigned_to"])
+        # 重新排队不续转（重派从 0% 开始），上次那一刻的进度同时清掉，免得排队时还显示成「已经转到 5%」（M-811）
         done = self._guarded_update(r, "state='queued', attempts=?, assigned_to=NULL, worker_job_id=NULL, updated_at=?, error=?, "
-                                       "excluded=?, not_before=?, last_seen=NULL",
-                                    (attempts, ts, _j(error), json.dumps(excluded), now + float(self.cfg["retry_backoff_s"])))
+                                       "excluded=?, not_before=?, last_seen=NULL, progress=?",
+                                    (attempts, ts, _j(error), json.dumps(excluded), now + float(self.cfg["retry_backoff_s"]),
+                                     _j(tow_api.empty_progress())))
         tow_api.log("任务 %s 在 %s 上失败（%s%s），重新排队" % (r["id"], r["assigned_to"], error.get("code"),
                                                          "，第 %d 次过热" % thermal_n if thermal_n else ""))
         return done

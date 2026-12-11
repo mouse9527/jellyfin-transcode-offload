@@ -40,17 +40,34 @@ public static class JobStateMachine
         "Jellyfin 按文件名归组，默认播的不是成品（原片文件名和文件夹名相同而当主版本，或按文件名排序原片排在成品前面）。"
         + "插件改不了这个顺序；按 Owner 决定接受默认播原片，不改原片文件名、不改成品命名：看的时候在版本里手动选成品";
 
+    /// <summary>
+    /// 同上，但开着播放时自动选版本（M-776）：按开关口径不算待人工（M-811）。能不能自动换取决于客户端和开着哪个子开关
+    /// （例如只开服务端重排时，Jellyfin Web 12.4 播放带 MediaSourceId，不会自动换），所以不承诺一定不用手选。
+    /// </summary>
+    public const string SourceDefaultAutoSelectHint =
+        "Jellyfin 按文件名归组，默认排在前面的是原片。已开播放时自动选版本（M-776），按开关不算待人工；"
+        + "能不能自动换成品取决于客户端和当前开着的子开关（例如只开服务端重排时，网页播放不会自动换）。"
+        + "没自动换、原片又放不了时，在版本里手动选成品";
+
+    public const string SourceDefaultCode = "default_is_source";
+
+    public static string SourceDefaultMessage(bool autoSelect) => autoSelect ? SourceDefaultAutoSelectHint : SourceDefaultHint;
+
     public static void ApplyRemote(LedgerEntry e, RemoteJob remote, DateTime now, int maxAttempts)
     {
         e.RemoteState = remote.State;
         e.AssignedTo = remote.AssignedTo;
-        e.Percent = remote.Progress?.Percent;
-        e.Speed = remote.Progress?.Speed;
-        e.EtaSeconds = remote.Progress?.EtaSeconds;
-        e.Phase = remote.Progress?.Phase;
-        e.Throttle = remote.Progress?.Throttle;
-        e.PausedSeconds = remote.Progress?.PausedSeconds;
-        e.UploadPercent = remote.Progress?.UploadPercent;
+
+        // 排队中的任务没在转：被中止后重新排队时，调度服务可能还带着上次那一刻的进度（M-811），
+        // 重派会从 0% 开始（不续转），这里不留旧进度，免得页面显示成「已经转到 5%」
+        var progress = remote.State == "queued" ? null : remote.Progress;
+        e.Percent = progress?.Percent;
+        e.Speed = progress?.Speed;
+        e.EtaSeconds = progress?.EtaSeconds;
+        e.Phase = progress?.Phase;
+        e.Throttle = progress?.Throttle;
+        e.PausedSeconds = progress?.PausedSeconds;
+        e.UploadPercent = progress?.UploadPercent;
         e.UpdatedUtc = now;
         e.ResubmitSameId = false;
         e.WaitReason = null;
@@ -225,7 +242,8 @@ public static class JobStateMachine
         e.ErrorMessage = "Jellyfin ffprobe 校验不过：" + string.Join("; ", problems);
     }
 
-    public static void ApplyLink(LedgerEntry e, LinkDecision d, DateTime now)
+    /// <param name="autoSelect">播放时自动选版本（M-776）开着：<c>default_is_source</c> 的说明改成「按开关不算待人工，能不能自动换取决于客户端和开关」。</param>
+    public static void ApplyLink(LedgerEntry e, LinkDecision d, DateTime now, bool autoSelect = false)
     {
         e.UpdatedUtc = now;
         switch (d)
@@ -250,8 +268,8 @@ public static class JobStateMachine
                 // 对账时主版本变成成品就清掉标记（见 AlreadyGrouped）
                 e.State = EntryState.Done;
                 e.LinkMode ??= "jellyfin";
-                e.ErrorCode = "default_is_source";
-                e.ErrorMessage = SourceDefaultHint;
+                e.ErrorCode = SourceDefaultCode;
+                e.ErrorMessage = SourceDefaultMessage(autoSelect);
                 break;
             case LinkDecision.SourceMissing:
                 e.State = EntryState.Failed;
@@ -266,6 +284,69 @@ public static class JobStateMachine
             default:
                 break;
         }
+    }
+
+    /// <summary>
+    /// 挂版本（跟踪里的 AwaitingLink）判定之后改「待人工」标记：归组冲突加 <c>link_conflict</c>；默认播原片时，
+    /// 自动选版本（M-776）关着加 <c>default_is_source</c>，开着只清这个路径上的 <c>default_is_source</c>（M-811，
+    /// 同一路径别的原因，例如 <c>no_stream_info</c>，不能被顺手删掉）；其余完成的按原来的口径清掉这个路径的标记。
+    /// </summary>
+    public static void ApplyLinkFlags(JobLedger ledger, LedgerEntry e, LinkDecision d, bool autoSelect, DateTime now)
+    {
+        switch (d)
+        {
+            case LinkDecision.Conflict:
+                ledger.SetFlag(e.SourcePath, "link_conflict", e.Hits, now);
+                break;
+            case LinkDecision.GroupedSourceDefault when autoSelect:
+                ledger.ClearFlag(e.SourcePath, SourceDefaultCode);
+                break;
+            case LinkDecision.GroupedSourceDefault:
+                ledger.SetFlag(e.SourcePath, SourceDefaultCode, e.Hits, now);
+                break;
+            default:
+                if (e.State == EntryState.Done)
+                {
+                    ledger.ClearFlag(e.SourcePath);
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>
+    /// 「待人工」里 <c>default_is_source</c> 的去留跟着自动选版本（M-776）的开关走（M-811）：
+    /// 开着时删掉这类标记、完成单上的说明改成「按开关不算待人工、能不能自动换取决于客户端和开关」；关掉后按原来的口径重新列进待人工、说明换回「手动选成品」。
+    /// 只动完成且带 <c>default_is_source</c> 的单子和这个原因的标记，不改判定规则，也不动别的标记。返回改了几处（0 = 不用存）。
+    /// </summary>
+    public static int SyncSourceDefaultFlags(JobLedger ledger, bool autoSelect, DateTime now)
+    {
+        var changed = autoSelect ? ledger.ClearFlagsWithReason(SourceDefaultCode) : 0;
+        var message = SourceDefaultMessage(autoSelect);
+        foreach (var e in ledger.Entries())
+        {
+            if (e.State != EntryState.Done || e.ErrorCode != SourceDefaultCode)
+            {
+                continue;
+            }
+
+            if (e.ErrorMessage != message)
+            {
+                e.ErrorMessage = message;
+                e.Notes.Add(autoSelect
+                    ? "已开播放时自动选版本（M-776），default_is_source 不再算待人工"
+                    : "播放时自动选版本（M-776）已关，default_is_source 重新列进待人工");
+                changed++;
+            }
+
+            if (!autoSelect && !ledger.HasFlag(e.SourcePath))
+            {
+                ledger.SetFlag(e.SourcePath, SourceDefaultCode, e.Hits, now);
+                changed++;
+            }
+        }
+
+        return changed;
     }
 
     private static void Fail(LedgerEntry e, string code, string message, DateTime now)

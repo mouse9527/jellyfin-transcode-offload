@@ -412,6 +412,7 @@ public sealed class OffloadEngine : IDisposable
             var service = CreateService();
             var now = DateTime.UtcNow;
             var waitingForIndex = false;
+            var autoSelect = DirectPlaySwitches.AnyActive(cfg);
             _serviceDraining = false;
             foreach (var e in Ledger.Entries())
             {
@@ -448,24 +449,14 @@ public sealed class OffloadEngine : IDisposable
                             }
 
                             var d = await _linker.TryLinkAsync(e, cfg.PreferOutputAsDefault, Ledger.Save, ct).ConfigureAwait(false);
-                            JobStateMachine.ApplyLink(e, d, now);
+                            JobStateMachine.ApplyLink(e, d, now, autoSelect);
                             if (d == LinkDecision.Wait && e.VerifiedUtc < now.AddMinutes(-10))
                             {
                                 waitingForIndex = true;
                             }
 
-                            if (d == LinkDecision.Conflict)
-                            {
-                                Ledger.SetFlag(e.SourcePath, "link_conflict", e.Hits, now);
-                            }
-                            else if (d == LinkDecision.GroupedSourceDefault)
-                            {
-                                Ledger.SetFlag(e.SourcePath, "default_is_source", e.Hits, now);
-                            }
-                            else if (e.State == EntryState.Done)
-                            {
-                                Ledger.ClearFlag(e.SourcePath);
-                            }
+                            // 开着自动选版本（M-776）时 default_is_source 不进待人工，只清这个原因的标记（M-811）
+                            JobStateMachine.ApplyLinkFlags(Ledger, e, d, autoSelect, now);
 
                             break;
                     }
@@ -486,6 +477,8 @@ public sealed class OffloadEngine : IDisposable
                 }
             }
 
+            // 开关改过以后，已有的 default_is_source 标记和说明跟着改（M-811）
+            JobStateMachine.SyncSourceDefaultFlags(Ledger, autoSelect, now);
             Ledger.Save();
             if (waitingForIndex && cfg.ScanCooldownMinutes > 0 && _lastScanRequest < now.AddMinutes(-cfg.ScanCooldownMinutes))
             {
@@ -527,9 +520,11 @@ public sealed class OffloadEngine : IDisposable
         try
         {
             var now = DateTime.UtcNow;
+            var cfg = Config;
+            var autoSelect = DirectPlaySwitches.AnyActive(cfg);
             foreach (var e in Ledger.Entries().Where(x => x.State == EntryState.Done))
             {
-                var facts = _linker.Inspect(e.SourcePath, e.OutputPath ?? e.ExpectedOutputPath, Config.PreferOutputAsDefault, out _, out _);
+                var facts = _linker.Inspect(e.SourcePath, e.OutputPath ?? e.ExpectedOutputPath, cfg.PreferOutputAsDefault, out _, out _);
                 if (!facts.OutputListedBySource && !facts.SameItem)
                 {
                     e.State = EntryState.AwaitingLink;
@@ -538,15 +533,22 @@ public sealed class OffloadEngine : IDisposable
                 }
                 else
                 {
-                    // 已归组：按现状复核默认播放的标记。默认不是成品（Owner 已接受）就补上 default_is_source，变成成品了就清掉；状态保持完成
+                    // 已归组：按现状复核默认播放的标记。默认不是成品（Owner 已接受）就补上 default_is_source，变成成品了就清掉；状态保持完成。
+                    // 开着自动选版本（M-776）时只在单子上记，不进待人工（M-811）
                     var d = VersionLinkPlanner.Decide(facts);
-                    if (d == LinkDecision.GroupedSourceDefault && e.ErrorCode != "default_is_source")
+                    if (d == LinkDecision.GroupedSourceDefault && e.ErrorCode != JobStateMachine.SourceDefaultCode)
                     {
-                        JobStateMachine.ApplyLink(e, d, now);
-                        Ledger.SetFlag(e.SourcePath, "default_is_source", e.Hits, now);
-                        e.Notes.Add("对账发现默认播放的不是成品（已接受），标 default_is_source");
+                        JobStateMachine.ApplyLink(e, d, now, autoSelect);
+                        if (!autoSelect)
+                        {
+                            Ledger.SetFlag(e.SourcePath, JobStateMachine.SourceDefaultCode, e.Hits, now);
+                        }
+
+                        e.Notes.Add(autoSelect
+                            ? "对账发现默认播放的不是成品（已接受），标 default_is_source；已开自动选版本，不算待人工"
+                            : "对账发现默认播放的不是成品（已接受），标 default_is_source");
                     }
-                    else if (d == LinkDecision.AlreadyGrouped && e.ErrorCode == "default_is_source")
+                    else if (d == LinkDecision.AlreadyGrouped && e.ErrorCode == JobStateMachine.SourceDefaultCode)
                     {
                         JobStateMachine.ApplyLink(e, d, now);
                         Ledger.ClearFlag(e.SourcePath);
@@ -555,6 +557,7 @@ public sealed class OffloadEngine : IDisposable
                 }
             }
 
+            JobStateMachine.SyncSourceDefaultFlags(Ledger, autoSelect, now);
             Ledger.Save();
         }
         finally
