@@ -30,6 +30,12 @@
 分辨率超上限才缩放；音轨按语言优先级 → 默认轨 → 第一条。编码器名、level 写法在配置 `encoders` 里。
 SDR 用的 `c2.qti.hevc.encoder` **没有实测过**（M-707 只测了 HDR10）。
 
+**色彩标记按目标写死**（M-774）：原片常常不写色彩信息，不显式指定时 `c2.qti.hevc.encoder` 的默认标记不稳定
+（平时 `smpte170m` / 原色 unknown / 矩阵 GBR，M-747 两次被标成 `smpte2084`）。现在命令里总带：
+- SDR：`-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv`（M-747 在 mouse-mi-14 上实测三项都变成 bt709）；
+- HDR10：`-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc`，编码器照旧 `.hdr`。**这条没在手机上实测过**，
+  上线前要用《流浪地球2》截一段验证成品三项是 bt2020 / smpte2084 / bt2020nc。
+
 **原片检查**：要 HDR10 而原片不是 HDR10、杜比视界 P5（没有 HDR10 兼容层）、要 SDR 而原片是 HDR，都直接失败
 （`unsupported_source`，不可重试）——手机上不做色调映射。
 
@@ -40,7 +46,9 @@ SDR 用的 `c2.qti.hevc.encoder` **没有实测过**（M-707 只测了 HDR10）�
 - 同名外挂已经存在（例如人工放的 `.zh.srt`）就不覆盖。
 
 **写文件**：先占位 `<成品名>.mp4.part`（`O_EXCL`），ffmpeg 写完后本地 ffprobe 校验（编码、profile、level、分辨率上限、
-HDR10、AAC 声道、时长误差 ≤ max(2s, 0.5%)），通过才改名为 `<成品名>.mp4`。成品已存在 → `output_exists`；
+HDR10、色彩三项（原色 / 传递特性 / 矩阵：SDR 要 bt709 / bt709 / bt709，HDR10 要 bt2020 / smpte2084 / bt2020nc；
+缺失、unknown、GBR 都不合格）、AAC 声道、时长误差 ≤ max(2s, 0.5%)），通过才改名为 `<成品名>.mp4`。
+色彩三项只在 worker 本地校验，不加进接口 v1 的 `ProbeSummary`（字段是封闭的）。成品已存在 → `output_exists`；
 别人的 `.part` 两小时内还在变 → `output_busy`（可重试），超过两小时没动当作残留删掉。失败、取消、重启都删掉本任务的 `.part`。
 开跑前按码率估算空间，不够 → `no_space`。
 

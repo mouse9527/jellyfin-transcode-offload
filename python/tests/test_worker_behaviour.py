@@ -89,6 +89,10 @@ class WorkerBehaviour(Harness):
         self.assertEqual(res["skipped_subtitles"], [{"codec": "hdmv_pgs_subtitle", "language": "eng", "reason": "graphic_no_ocr"}])
         self.assertEqual(res["probe"]["video"]["level"], "5.1")
         self.assertTrue(res["probe"]["video"]["hdr10"])
+        self.assertNotIn("color_primaries", res["probe"]["video"])   # 接口 v1 的 ProbeSummary 不加字段
+        call = self.env.ffmpeg_calls()[-1]
+        self.assertEqual(call[call.index("-color_primaries") + 1], "bt2020")
+        self.assertEqual(call[call.index("-colorspace") + 1], "bt2020nc")
         log = self.env.awake_log()
         self.assertEqual(log[0], "start")
         self.assertEqual(log[-1], "stop")
@@ -216,6 +220,22 @@ class WorkerBehaviour(Harness):
         self.assertEqual(done["error"]["code"], "verify_failed")
         self.assertIn("level 6.1", done["error"]["message"])
         self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".mp4") or n.endswith(".part")])
+
+    def test_verify_failure_on_wrong_color_tags(self):
+        # 编码器不听 -color_* 参数、矩阵标成 GBR（M-747 的情况）：本地校验拦下，不改名成成品
+        self.env.set_ctl(colors_override={"color_space": "gbr"})
+        _, _, req = self.submit()
+        done = self.wait(req["id"])
+        self.assertEqual(done["error"]["code"], "verify_failed")
+        self.assertIn("矩阵 gbr，要 bt2020nc", done["error"]["message"])
+        self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".mp4") or n.endswith(".part")])
+
+    def test_verify_failure_on_missing_color_tags(self):
+        self.env.set_ctl(colors_override={"color_primaries": None})
+        _, _, req = self.submit()
+        done = self.wait(req["id"])
+        self.assertEqual(done["error"]["code"], "verify_failed")
+        self.assertIn("原色 缺失", done["error"]["message"])
 
     def test_output_exists(self):
         _, _, req = self.submit(extra_files=[("A (2020) - 2160p HEVC HDR10.mp4", "x")])

@@ -2,7 +2,7 @@
 
 读输入文件（或 http URL）里的假 ffprobe JSON，按参数（-profile:v、-level:v、-vf scale、-ac、-f）写出假成品，
 -progress pipe:1 的进度打到 stdout。ctl.json 控制：seconds（总时长）、exit（退出码）、
-level_override（成品 level 整数）、duration_delta（成品时长偏差）、slow_seconds（输入路径含 slow 时）、
+level_override（成品 level 整数）、colors_override（成品色彩字段，模拟编码器不听 -color_* 参数）、duration_delta（成品时长偏差）、slow_seconds（输入路径含 slow 时）、
 stall_after_s（跑这么多秒后卡死：进度不再前进、也不退出，模拟 MediaCodec 卡住）。
 每次调用把参数追加到 ctl.json 同目录的 ffmpeg_calls.jsonl。
 """
@@ -88,6 +88,11 @@ if vf and vf.startswith("scale="):
     w, h = (int(x) for x in vf[len("scale="):].split(":")[:2])
 level = arg("-level:v", "5.1").lstrip("hm")
 profile = arg("-profile:v")
+# 成品色彩标记：照 -color_primaries / -color_trc / -colorspace 写；没给参数时模拟 c2.qti.hevc.encoder 的默认（M-747 实测）
+colors = {"color_primaries": arg("-color_primaries", "unknown"), "color_transfer": arg("-color_trc", "smpte170m"),
+          "color_space": arg("-colorspace", "gbr")}
+colors.update(ctl.get("colors_override") or {})
+colors = {k: val for k, val in colors.items() if val is not None}
 out_probe = {
     "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": str(duration + float(ctl.get("duration_delta", 0)))},
     "streams": [
@@ -95,7 +100,7 @@ out_probe = {
          "profile": "Main 10" if profile == "main10" else "Main",
          "level": int(ctl.get("level_override", round(float(level) * 30))),
          "width": w, "height": h, "pix_fmt": "yuv420p10le" if profile == "main10" else "yuv420p",
-         "color_transfer": v.get("color_transfer"), "bit_rate": "35000000", "disposition": {}},
+         "bit_rate": "35000000", "disposition": {}, **colors},
         {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": int(arg("-ac", "2")),
          "tags": {"language": "chi"}},
     ],

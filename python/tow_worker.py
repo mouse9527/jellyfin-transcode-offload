@@ -530,6 +530,43 @@ def is_hdr10_stream(v):
     return (v or {}).get("color_transfer") == "smpte2084"
 
 
+# 成品的色彩标记（M-774）。原片常常不写色彩信息，不显式指定时 c2.qti.hevc.encoder 的默认标记不稳定
+# （平时 smpte170m / 原色 unknown / 矩阵 GBR，M-747 两次被标成 smpte2084），所以编码时按目标写死、校验时三项都核对。
+# 键是 ffprobe 的字段名：color_primaries 原色、color_transfer 传递特性、color_space 矩阵。
+TARGET_COLORS = {
+    "sdr": {"color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709"},
+    "hdr10": {"color_primaries": "bt2020", "color_transfer": "smpte2084", "color_space": "bt2020nc"},
+}
+# 只有 SDR 写 -color_range tv（M-747 在 mouse-mi-14 上实测过）；HDR10 按 M-774 只写三项
+TARGET_COLOR_RANGE = {"sdr": "tv"}
+
+
+def color_args(dynamic_range):
+    c = TARGET_COLORS[dynamic_range]
+    args = ["-color_primaries", c["color_primaries"], "-color_trc", c["color_transfer"],
+            "-colorspace", c["color_space"]]
+    if dynamic_range in TARGET_COLOR_RANGE:
+        args += ["-color_range", TARGET_COLOR_RANGE[dynamic_range]]
+    return args
+
+
+def output_colors(probe):
+    """成品 ffprobe JSON -> 主视频流的三项色彩字段（缺失为 None）。不放进 ProbeSummary：接口 v1 的字段是封闭的。"""
+    v = main_video(probe.get("streams") or []) or {}
+    return {k: v.get(k) for k in ("color_primaries", "color_transfer", "color_space")}
+
+
+def color_problems(colors, dynamic_range):
+    """三项必须和目标完全一致；缺失、unknown、GBR、错配都算不合格。"""
+    labels = {"color_primaries": "原色", "color_transfer": "传递特性", "color_space": "矩阵"}
+    problems = []
+    for k, want in TARGET_COLORS[dynamic_range].items():
+        got = (colors or {}).get(k)
+        if got != want:
+            problems.append("%s %s，要 %s" % (labels[k], got if got else "缺失", want))
+    return problems
+
+
 def dovi_info(v):
     for sd in (v or {}).get("side_data_list") or []:
         if "dv_profile" in sd:
@@ -705,6 +742,7 @@ def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs,
              "-bitrate_mode", vt["rate_control"], "-b:v", "%dk" % vt["bitrate_kbps"]]
     if enc.get("tag"):
         args += ["-tag:v", enc["tag"]]
+    args += color_args(vt["dynamic_range"])
     args += list(enc.get("extra_args") or [])
     if a is not None:
         channels = min(int(at["channels"]), int(a.get("channels") or at["channels"]))
@@ -722,8 +760,8 @@ def estimate_bytes(target, duration_s):
     return tow_api.estimate_output_bytes(target, duration_s)
 
 
-def verify_output(summary, target, source_duration, vcfg):
-    """成品是否符合目标规格；返回问题列表（空 = 通过）。"""
+def verify_output(summary, target, source_duration, vcfg, colors):
+    """成品是否符合目标规格；返回问题列表（空 = 通过）。colors 来自 output_colors(成品 ffprobe)。"""
     problems = []
     vt, at = target["video"], target["audio"]
     v = summary["video"]
@@ -740,6 +778,7 @@ def verify_output(summary, target, source_duration, vcfg):
         problems.append("不是 HDR10（color_transfer=%s）" % v["color_transfer"])
     if vt["dynamic_range"] == "sdr" and v["hdr10"]:
         problems.append("要 SDR，成品是 HDR10")
+    problems += color_problems(colors, vt["dynamic_range"])
     auds = summary["audio"]
     if not auds:
         problems.append("没有音轨")
@@ -1353,7 +1392,7 @@ class Worker:
             if out_probe is None:
                 raise JobFailure("verify_failed", "ffprobe 读不了成品", True)
             summary = summarize(out_probe, os.path.getsize(part))
-            problems = verify_output(summary, target, duration, self.cfg["verify"])
+            problems = verify_output(summary, target, duration, self.cfg["verify"], output_colors(out_probe))
             if problems:
                 raise JobFailure("verify_failed", "; ".join(problems), True)
             self._guard(job["id"], force=True)      # ffprobe 读大文件可能要一阵
