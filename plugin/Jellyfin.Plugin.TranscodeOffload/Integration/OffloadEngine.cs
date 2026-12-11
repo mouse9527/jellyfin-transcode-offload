@@ -201,8 +201,8 @@ public sealed class OffloadEngine : IDisposable
 
     /// <summary>
     /// 「待人工」标记只在扫描评估到 Jellyfin 现有条目时才写或清；文件删掉、Jellyfin 扫库把条目移除后，扫描再也走不到那个路径，
-    /// 标记会一直留着（M-816）。整轮扫描后按 <see cref="MissingFlagPruner"/> 的条件清掉：Jellyfin 这一轮没有这个路径、文件不在、
-    /// 同一片库根目录下离它最近的别的条目能读到（排除 NAS 挂载断了的情况）。
+    /// 标记会一直留着（M-816）。整轮扫描后按 <see cref="MissingFlagPruner"/> 的条件清掉：Jellyfin 这一轮没有这个路径、文件明确不存在、
+    /// 上一级读得到的目录列出来不含它（读不了、空目录、NAS 挂载断了都不清）。
     /// </summary>
     private void PruneMissingFlags(List<string> libraryPaths)
     {
@@ -219,7 +219,7 @@ public sealed class OffloadEngine : IDisposable
             return;
         }
 
-        foreach (var f in MissingFlagPruner.Prune(Ledger, libraryPaths, roots, File.Exists))
+        foreach (var f in MissingFlagPruner.Prune(Ledger, libraryPaths, roots, new FileSystemProbe()))
         {
             _logger.LogInformation("文件已删除、Jellyfin 里也没有这个条目，清掉待人工标记 {Reason}：{Path}", f.Reason, f.Path);
         }

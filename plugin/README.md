@@ -223,7 +223,7 @@ Jellyfin 12.4 的 `POST /Items/{itemId}/PlaybackInfo` 先按客户端上报的 D
   调度服务挂起（`hold`）的兼容性和手机状态反序列化（`HoldCompatTests`）、按客户端能力选版本的排序规则（`DirectPlayOrderTests`）
   和 PlaybackInfo 过滤器的生效条件 / 异常兜底 / 注册进 MVC 全局过滤器（`PlaybackInfoFilterTests`）、
   网页脚本注入 / 开关 / 向 File Transformation 注册（`WebScriptInjectorTests`）、
-  文件已删除的待人工标记什么时候清、挂载读不到时不误清（`MissingFlagPrunerTests`）。
+  文件已删除的待人工标记什么时候清、目录读不了 / 挂载断了 / 空目录时不误清（`MissingFlagPrunerTests`）。
 - `web-tests/`：网页脚本纯函数的 Node 单测（`node --test plugin/web-tests/`），在 `build-test` 里跑。
 - `e2e-playbackinfo` job（矩阵：装 / 不装 File Transformation 12.4）：拉 `jellyfin/jellyfin:12.4`，装上本插件，
   用 jellyfin-ffmpeg 生成一部两版本的测试片，跑 `e2e/playbackinfo_e2e.py`：开关关时 Jellyfin 把放不了的原片钉第一（缺口复现）；
@@ -238,10 +238,12 @@ Jellyfin 12.4 的 `POST /Items/{itemId}/PlaybackInfo` 先按客户端上报的 D
 - Jellyfin 按文件名归组时插件改不了默认播放（12.4 没有接口，改数据库下次扫库会被冲掉）。默认播的不是成品的（原片与文件夹同名，
   或不同名但排序在成品前面）标 `default_is_source`，用户手动选成品版本（Owner 2026-12-10 决定接受，不改原片文件名、不改成品命名）；
   开着播放时自动选版本时按开关口径不算待人工，能不能自动换取决于客户端和开着哪个子开关（M-811）。
-- 「待人工」标记的文件删掉后，标记在下一轮完整扫描（计划任务或扫库后的扫描）结束时清掉（M-816），三个条件同时满足才清：
-  ① 这一轮 Jellyfin 返回的电影 / 剧集里没有这个路径（Jellyfin 扫库已经移除了条目）；② 文件不存在；
-  ③ 路径在某个媒体库根目录下，并且从它的上一级目录往上、第一个还有别的 Jellyfin 条目的目录里，至少有一个条目的文件读得到
-  （最多试 3 个）。NAS 挂载断了时邻居文件也读不到，就不清；Jellyfin 这一轮没返回任何条目、或读不到媒体库根目录时也不清。
+- 「待人工」标记的文件删掉后，标记在下一轮完整扫描（计划任务或扫库后的扫描）结束时清掉（M-816），下面全部满足才清：
+  ① 这一轮 Jellyfin 返回的电影 / 剧集里没有这个路径（Jellyfin 扫库已经移除了条目）；② 查文件得到「明确不存在」
+  （ENOENT / ENOTDIR；I/O 错误、超时、没权限都算读不了，不清）；③ 路径在某个媒体库根目录下，从文件所在目录往上（最多到根目录），
+  途经的目录都明确不存在（整个文件夹删了），第一个读得到的目录列得出来、不是空的，并且列表里没有通往这个文件的那一级名字。
+  任何一级读不了就不清；只认这条路径自己的上级目录，不拿别的目录（例如同剧另一季）作证；空目录不算证据（没挂上的挂载点就是空目录），
+  所以文件夹里最后一个文件删掉、文件夹留着时不清，等文件夹也删了再清。Jellyfin 这一轮没返回任何条目、或读不到媒体库根目录时整轮不清。
   Jellyfin 还没扫到删除（条目还在）时标记照旧留着，等扫库后的那一轮扫描再清。只清标记，不动台账里的任务行；插件总开关关着时扫描不跑，也不清。
 - 以上默认播放的判断依据是 12.4 源码（`BaseItem.GetMediaSources` 把条目自己排第一、`VideoListResolver` 的主版本选择），
   在临时 Jellyfin 实例上实测之前算**未验证**。
