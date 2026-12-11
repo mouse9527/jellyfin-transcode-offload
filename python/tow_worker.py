@@ -173,6 +173,14 @@ COLOR_WANT = {
     "sdr": {"primaries": "bt709", "transfer": "bt709", "matrix": "bt709"},
     "hdr10": {"primaries": "bt2020", "transfer": "smpte2084", "matrix": "bt2020nc"},
 }
+# HEVC 成品的 VUI 色彩字段用码流过滤器同一趟改写成目标值（M-777）：c2.qti.hevc.encoder 在 main10 SDR 下会随机忽略
+# -color_trc，把 VUI 的传递特性写成 smpte2084（M-747 实测 12 次错 5 次），原色、矩阵、范围一直是对的。
+# -color_* 参数照写（写 mp4 的 colr），这里只管码流里的 VUI。数值是 H.273 码点：1 = bt709，9 = bt2020 / bt2020nc，
+# 16 = smpte2084（PQ）。HDR10 不写范围，和 COLOR_ARGS 一样。只改 VPS/SPS，不碰 SEI（MDCV、CLL）。
+HEVC_METADATA_BSF = {
+    "sdr": "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
+    "hdr10": "hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9",
+}
 # 成品校验不过的错误码：verify_failed 是规格问题（编码、profile、level、分辨率、音频、时长）；
 # 色彩标记问题细分成 verify_color_gbr（矩阵 GBR）、verify_color_unknown（原色 unknown / 缺失）、
 # verify_color_mismatch（三项里有和目标不一致的，比如 SDR 目标被标成 smpte2084）。都可以重试。
@@ -697,6 +705,32 @@ def scaled_size(width, height, max_w, max_h):
     return int(width * r) // 2 * 2, int(height * r) // 2 * 2
 
 
+# 成品 mp4 里 0 号流是视频（-map 先映射视频）。这些写法只命中视频流，拿出来由 worker 合成一条；
+# 不带流说明的 -bsf 同时命中音频，留在原处（视频这边被后面的 -bsf:v 盖掉，音频照旧）。
+VIDEO_ONLY_BSF_FLAGS = ("-bsf:v", "-bsf:V", "-bsf:v:0", "-bsf:V:0", "-bsf:0")
+VIDEO_BSF_FLAGS = VIDEO_ONLY_BSF_FLAGS + ("-bsf",)
+
+
+def split_video_bsf(extra_args):
+    """从 extra_args 里找原命令对视频流生效的码流过滤器，返回（剩下的参数，过滤器链或 None）。
+    ffmpeg 同一条流命中多个 -bsf 选项时只用最后一个（fftools/ffmpeg_opt.c opt_match_per_stream：
+    "only the last option ... will be used"），所以取最后一个命中视频流的值、整条原样保留；
+    前面被它盖掉的不会被重新启用（审查 R2）。只命中视频的写法从参数里拿掉，-bsf 留着给音频。"""
+    rest, chain = [], None
+    i = 0
+    while i < len(extra_args):
+        a = extra_args[i]
+        if a in VIDEO_BSF_FLAGS and i + 1 < len(extra_args):
+            value = str(extra_args[i + 1]).strip()
+            chain = value or None
+            if a in VIDEO_ONLY_BSF_FLAGS:
+                i += 2
+                continue
+        rest.append(a)
+        i += 1
+    return rest, chain
+
+
 def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs, input_args=()):
     streams = probe.get("streams") or []
     v = main_video(streams)
@@ -721,10 +755,20 @@ def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs,
              "-bitrate_mode", vt["rate_control"], "-b:v", "%dk" % vt["bitrate_kbps"]]
     if enc.get("tag"):
         args += ["-tag:v", enc["tag"]]
-    args += list(enc.get("extra_args") or [])
+    extra = list(enc.get("extra_args") or [])
+    bsf_chain = None
+    if vt["codec"] == "hevc":
+        extra, bsf_chain = split_video_bsf(extra)
+    args += extra
     # 色彩标记显式写死（M-775）：不写的话 c2.qti.hevc.encoder 自己定，平常是 smpte170m / 原色 unknown / 矩阵 GBR，
     # 偶尔会写成 smpte2084（E08、E09 因此被判成 HDR10）。放在 extra_args 后面，同名参数以这里为准。
     args += list(COLOR_ARGS[vt["dynamic_range"]])
+    # 编码器写进 VUI 的色彩字段不可信（M-777）：HEVC 成品再用 hevc_metadata 改写一遍，verify_output 仍兜底。
+    # ffmpeg 同一输出流的 -bsf 只认最后一个，所以 extra_args 里原本对视频生效的那条过滤器链（比如 hevc_metadata=level=153）
+    # 不能另写一个 -bsf:v 盖掉，而是在它后面接上色彩改写，合成一条：原链原样在前，色彩字段以链尾为准。
+    if vt["codec"] == "hevc":
+        color_bsf = HEVC_METADATA_BSF[vt["dynamic_range"]]
+        args += ["-bsf:v", bsf_chain + "," + color_bsf if bsf_chain else color_bsf]
     if a is not None:
         channels = min(int(at["channels"]), int(a.get("channels") or at["channels"]))
         args += ["-c:a", "aac", "-b:a", "%dk" % at["bitrate_kbps"], "-ac", str(channels)]
