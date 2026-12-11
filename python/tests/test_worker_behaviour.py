@@ -224,8 +224,8 @@ class WorkerBehaviour(Harness):
         self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".mp4") or n.endswith(".part")])
 
     def test_color_tags_wrong_fails_with_color_code(self):
-        # M-775：编码器没按参数写色彩标记（矩阵 GBR）→ 校验不过，错误码能看出原因，可重试，不留成品
-        self.env.set_ctl(color_override={"color_space": "gbr"})
+        # M-775：编码器没按参数写色彩标记（矩阵 GBR），码流过滤器也没生效 → 校验不过，错误码能看出原因，可重试，不留成品
+        self.env.set_ctl(color_override={"color_space": "gbr"}, bsf_noop=True)
         _, _, req = self.submit()
         done = self.wait(req["id"])
         self.assertEqual(done["state"], "failed")
@@ -236,7 +236,7 @@ class WorkerBehaviour(Harness):
 
     def test_color_primaries_unknown_fails_with_own_code(self):
         # 审查 R1：原色 unknown 和矩阵 GBR 上报的错误码要能区分（GitHub #12）
-        self.env.set_ctl(color_override={"color_primaries": "unknown"})
+        self.env.set_ctl(color_override={"color_primaries": "unknown"}, bsf_noop=True)
         _, _, req = self.submit()
         done = self.wait(req["id"])
         self.assertEqual(done["state"], "failed")
@@ -246,14 +246,14 @@ class WorkerBehaviour(Harness):
         self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".mp4") or n.endswith(".part")])
 
     def test_color_primaries_missing_fails_with_unknown_code(self):
-        self.env.set_ctl(color_override={"color_primaries": None})
+        self.env.set_ctl(color_override={"color_primaries": None}, bsf_noop=True)
         _, _, req = self.submit()
         done = self.wait(req["id"])
         self.assertEqual(done["error"]["code"], "verify_color_unknown")
 
     def test_sdr_tagged_smpte2084_fails(self):
-        # E08、E09：SDR 目标的成品被标成 smpte2084
-        self.env.set_ctl(color_override={"color_transfer": "smpte2084"})
+        # E08、E09：SDR 目标的成品被标成 smpte2084，hevc_metadata 也没改过来 → verify_output 兜底
+        self.env.set_ctl(color_override={"color_transfer": "smpte2084"}, bsf_noop=True)
         target = copy.deepcopy(worker_fixture.hdr_request("x", "/x", "x")["target"])
         target["video"].update(dynamic_range="sdr", profile="main", level="4.1", max_width=1920, max_height=1080,
                                bitrate_kbps=10000)
@@ -261,6 +261,37 @@ class WorkerBehaviour(Harness):
         done = self.wait(req["id"])
         self.assertEqual(done["error"]["code"], "verify_color_mismatch")
         self.assertIn("smpte2084", done["error"]["message"])
+
+    def sdr_target(self):
+        target = copy.deepcopy(worker_fixture.hdr_request("x", "/x", "x")["target"])
+        target["video"].update(dynamic_range="sdr", profile="main10", level="4.1", max_width=1920, max_height=1080,
+                               bitrate_kbps=10000)
+        return target
+
+    def test_sdr_encoder_ignores_color_trc_bsf_fixes_vui(self):
+        # M-777：c2.qti.hevc.encoder 在 main10 SDR 下随机忽略 -color_trc、把 VUI 写成 smpte2084；
+        # hevc_metadata 同一趟改写成 bt709，成品校验通过，不用重试
+        self.env.set_ctl(color_override={"color_transfer": "smpte2084"})
+        _, _, req = self.submit(probe=worker_fixture.source_probe(width=1920, height=800, transfer="bt709"),
+                                target=self.sdr_target())
+        done = self.wait(req["id"])
+        self.assertEqual(done["state"], "succeeded", done.get("error"))
+        self.assertEqual(len(self.env.ffmpeg_calls()), 1)
+        args = self.env.ffmpeg_calls()[-1]
+        self.assertEqual(args[args.index("-bsf:v") + 1], tow_worker.HEVC_METADATA_BSF["sdr"])
+        self.assertEqual(args[args.index("-color_trc") + 1], "bt709")
+        self.assertIn("A (2020) - 2160p HEVC HDR10.mp4", os.listdir(self.dir_of(req)))
+
+    def test_hdr10_encoder_writes_default_tags_bsf_fixes_vui(self):
+        # 编码器完全不按参数写（原色 unknown / smpte170m / GBR）时，HDR10 成品也由 hevc_metadata 改对
+        self.env.set_ctl(color_override={"color_primaries": "unknown", "color_transfer": "smpte170m",
+                                         "color_space": "gbr"})
+        _, _, req = self.submit()
+        done = self.wait(req["id"])
+        self.assertEqual(done["state"], "succeeded", done.get("error"))
+        self.assertTrue(done["result"]["probe"]["video"]["hdr10"])
+        args = self.env.ffmpeg_calls()[-1]
+        self.assertEqual(args[args.index("-bsf:v") + 1], tow_worker.HEVC_METADATA_BSF["hdr10"])
 
     def test_sdr_job_passes_bt709_tags(self):
         target = copy.deepcopy(worker_fixture.hdr_request("x", "/x", "x")["target"])
@@ -381,6 +412,28 @@ class _SignalLog:
 
     def __exit__(self, *_exc):
         tow_worker._signal_group = self.orig
+
+
+class ExtraBsfKept(Harness):
+    """审查 R1：encoders.hevc.extra_args 已配视频码流过滤器时，色彩改写接在它后面，两者同一趟都生效。"""
+    cfg_over = {"encoders": {"hevc": {"extra_args": ["-bsf:v", "hevc_metadata=level=150"]}}}
+
+    def test_extra_level_bsf_and_color_bsf_both_apply(self):
+        # 编码器按 -level:v 写 5.1（153）、并忽略 -color_trc 写成 smpte2084；
+        # 已配的 level=150 和 M-777 的色彩改写都生效：成品 level 5、传递特性 bt709，一次成功
+        self.env.set_ctl(color_override={"color_transfer": "smpte2084"})
+        target = copy.deepcopy(worker_fixture.hdr_request("x", "/x", "x")["target"])
+        target["video"].update(dynamic_range="sdr", profile="main10", level="5.1", max_width=1920, max_height=1080,
+                               bitrate_kbps=10000)
+        _, _, req = self.submit(probe=worker_fixture.source_probe(width=1920, height=800, transfer="bt709"),
+                                target=target)
+        done = self.wait(req["id"])
+        self.assertEqual(done["state"], "succeeded", done.get("error"))
+        self.assertEqual(len(self.env.ffmpeg_calls()), 1)
+        self.assertEqual(done["result"]["probe"]["video"]["level"], "5")
+        args = self.env.ffmpeg_calls()[-1]
+        self.assertEqual(args.count("-bsf:v"), 1)
+        self.assertEqual(args[args.index("-bsf:v") + 1], "hevc_metadata=level=150," + tow_worker.HEVC_METADATA_BSF["sdr"])
 
 
 class HotStops(Harness):

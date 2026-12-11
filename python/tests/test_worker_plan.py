@@ -94,6 +94,95 @@ class FfmpegArgs(unittest.TestCase):
         self.assertEqual(args.count("-color_primaries"), 1)
         self.assertNotIn("-color_primaries", args[args.index("/m/o.part"):])
 
+    def test_hdr10_hevc_metadata_bsf(self):
+        # M-777：VUI 色彩字段同一趟用码流过滤器改写成目标值（H.273：9 = bt2020 / bt2020nc，16 = PQ），不写范围
+        subs = [{"index": 3, "path": "/m/o.chi.srt", "format": "srt", "language": "chi"}]
+        args = tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", subs)
+        self.assertEqual(flag(args, "-bsf:v"),
+                         "hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9")
+        self.assertEqual(args.count("-bsf:v"), 1)
+        # 是成品（mp4）的输出参数：在 -c:v 之后、成品路径之前，不落到字幕输出上
+        self.assertLess(args.index("-c:v"), args.index("-bsf:v"))
+        self.assertLess(args.index("-bsf:v"), args.index("/m/o.part"))
+        # -color_* 照写（mp4 的 colr）
+        self.assertEqual(flag(args, "-color_trc"), "smpte2084")
+
+    def test_sdr_hevc_metadata_bsf(self):
+        for profile in ("main", "main10"):
+            t = copy.deepcopy(SDR_TARGET)
+            t["video"]["profile"] = profile
+            args = tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", worker_fixture.source_probe(transfer="bt709"), t,
+                                                "/m/o.part", [])
+            self.assertEqual(flag(args, "-bsf:v"), "hevc_metadata=colour_primaries=1:transfer_characteristics=1:"
+                                                   "matrix_coefficients=1:video_full_range_flag=0", profile)
+            self.assertLess(args.index("-bsf:v"), args.index("/m/o.part"))
+            self.assertEqual(flag(args, "-color_trc"), "bt709")
+
+    def test_hevc_metadata_bsf_keeps_extra_args_bsf(self):
+        # 审查 R1：ffmpeg 同一输出流的 -bsf:v 只认最后一个。extra_args 里已配的视频码流过滤器（level=153 即 5.1）
+        # 不能被盖掉：合成一条链，已有的在前原样保留，色彩改写接在最后；extra_args 里别的参数不受影响
+        cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {
+            "extra_args": ["-bsf:v", "hevc_metadata=level=153", "-g", "60"]}}})
+        for target, mode in ((TARGET, "hdr10"), (SDR_TARGET, "sdr")):
+            args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(), target, "/m/o.part", [])
+            self.assertEqual(args.count("-bsf:v"), 1, mode)
+            self.assertEqual(flag(args, "-bsf:v"), "hevc_metadata=level=153," + tow_worker.HEVC_METADATA_BSF[mode])
+            self.assertLess(args.index("-bsf:v"), args.index("/m/o.part"))
+            self.assertEqual(flag(args, "-g"), "60")
+
+    def test_hevc_metadata_bsf_keeps_only_last_matching_extra_bsf(self):
+        # 审查 R2：多个 -bsf 命中视频流时 ffmpeg 只用最后一个。原来被盖掉的 filter_units（会剥 SEI、丢 MDCV / CLL）
+        # 不能被重新启用：只在最后那条链上接色彩改写
+        cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {"extra_args": [
+            "-bsf:v", "filter_units=remove_types=39|40", "-bsf:v:0", "hevc_metadata=level=153"]}}})
+        args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", [])
+        self.assertEqual(args.count("-bsf:v"), 1)
+        self.assertNotIn("-bsf:v:0", args)
+        self.assertFalse([a for a in args if "filter_units" in a])
+        self.assertEqual(flag(args, "-bsf:v"), "hevc_metadata=level=153," + tow_worker.HEVC_METADATA_BSF["hdr10"])
+
+    def test_hevc_metadata_bsf_keeps_last_chain_whole(self):
+        # 最后一条本身是链：整条原样保留，色彩改写接在后面；-bsf:0（0 号流就是视频）也算命中视频
+        cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {"extra_args": [
+            "-bsf:v", "hevc_metadata=level=150", "-bsf:0", "hevc_metadata=level=153,hevc_metadata=tick_rate=24"]}}})
+        args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", [])
+        self.assertNotIn("-bsf:0", args)
+        self.assertEqual(args.count("-bsf:v"), 1)
+        self.assertEqual(flag(args, "-bsf:v"), "hevc_metadata=level=153,hevc_metadata=tick_rate=24,"
+                                               + tow_worker.HEVC_METADATA_BSF["hdr10"])
+
+    def test_hevc_metadata_bsf_bare_bsf_last_wins_and_stays_for_audio(self):
+        # 不带流说明的 -bsf 在最后：它就是视频原本用的链（之前的 -bsf:v 已被它盖掉）；参数本身留着，音频照旧
+        cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {"extra_args": [
+            "-bsf:v", "hevc_metadata=level=153", "-bsf", "null"]}}})
+        args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", [])
+        self.assertEqual(flag(args, "-bsf"), "null")
+        self.assertLess(args.index("-bsf"), args.index("-bsf:v"))
+        self.assertEqual(args.count("-bsf:v"), 1)
+        self.assertEqual(flag(args, "-bsf:v"), "null," + tow_worker.HEVC_METADATA_BSF["hdr10"])
+        self.assertFalse([a for a in args if "level=153" in a])
+
+    def test_no_hevc_metadata_bsf_for_other_codecs(self):
+        cfg = tow_worker.merge(CFG, {"encoders": {"h264": {"encoder": "h264_mediacodec", "codec_name": "c2.qti.avc.encoder",
+                                                           "extra_args": []}}})
+        t = copy.deepcopy(SDR_TARGET)
+        t["video"].update(codec="h264", profile="high")
+        args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(transfer="bt709"), t,
+                                            "/m/o.part", [])
+        self.assertEqual(flag(args, "-c:v"), "h264_mediacodec")
+        self.assertNotIn("-bsf:v", args)
+
+    def test_non_hevc_extra_bsf_untouched(self):
+        # 非 HEVC 不加色彩改写，extra_args 里的 -bsf:v 原样留着
+        cfg = tow_worker.merge(CFG, {"encoders": {"h264": {"encoder": "h264_mediacodec", "codec_name": "c2.qti.avc.encoder",
+                                                           "extra_args": ["-bsf:v", "h264_metadata=level=41"]}}})
+        t = copy.deepcopy(SDR_TARGET)
+        t["video"].update(codec="h264", profile="high")
+        args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(transfer="bt709"), t,
+                                            "/m/o.part", [])
+        self.assertEqual(args.count("-bsf:v"), 1)
+        self.assertEqual(flag(args, "-bsf:v"), "h264_metadata=level=41")
+
     def test_scales_only_when_over_limit(self):
         probe = worker_fixture.source_probe(width=4096, height=2160)
         args = tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", probe, TARGET, "/m/o.part", [])
