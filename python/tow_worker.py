@@ -163,6 +163,22 @@ def _remove_quiet(p):
         pass
 
 
+# 成品的色彩标记（M-775）。ffmpeg 参数名 / ffprobe 字段名：原色 color_primaries，传递特性 color_trc / color_transfer，
+# 矩阵 colorspace / color_space，范围 color_range。HDR10 不写范围，和 M-707 实测时一样由编码器定。
+COLOR_ARGS = {
+    "sdr": ("-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"),
+    "hdr10": ("-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"),
+}
+COLOR_WANT = {
+    "sdr": {"primaries": "bt709", "transfer": "bt709", "matrix": "bt709"},
+    "hdr10": {"primaries": "bt2020", "transfer": "smpte2084", "matrix": "bt2020nc"},
+}
+# 成品校验不过的错误码：verify_failed 是规格问题（编码、profile、level、分辨率、音频、时长）；
+# 色彩标记问题细分成 verify_color_gbr（矩阵 GBR）、verify_color_unknown（原色 unknown / 缺失）、
+# verify_color_mismatch（三项里有和目标不一致的，比如 SDR 目标被标成 smpte2084）。都可以重试。
+VERIFY_FAILED = "verify_failed"
+
+
 class JobFailure(Exception):
     def __init__(self, code, message, retryable=False):
         super().__init__(message)
@@ -530,43 +546,6 @@ def is_hdr10_stream(v):
     return (v or {}).get("color_transfer") == "smpte2084"
 
 
-# 成品的色彩标记（M-774）。原片常常不写色彩信息，不显式指定时 c2.qti.hevc.encoder 的默认标记不稳定
-# （平时 smpte170m / 原色 unknown / 矩阵 GBR，M-747 两次被标成 smpte2084），所以编码时按目标写死、校验时三项都核对。
-# 键是 ffprobe 的字段名：color_primaries 原色、color_transfer 传递特性、color_space 矩阵。
-TARGET_COLORS = {
-    "sdr": {"color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709"},
-    "hdr10": {"color_primaries": "bt2020", "color_transfer": "smpte2084", "color_space": "bt2020nc"},
-}
-# 只有 SDR 写 -color_range tv（M-747 在 mouse-mi-14 上实测过）；HDR10 按 M-774 只写三项
-TARGET_COLOR_RANGE = {"sdr": "tv"}
-
-
-def color_args(dynamic_range):
-    c = TARGET_COLORS[dynamic_range]
-    args = ["-color_primaries", c["color_primaries"], "-color_trc", c["color_transfer"],
-            "-colorspace", c["color_space"]]
-    if dynamic_range in TARGET_COLOR_RANGE:
-        args += ["-color_range", TARGET_COLOR_RANGE[dynamic_range]]
-    return args
-
-
-def output_colors(probe):
-    """成品 ffprobe JSON -> 主视频流的三项色彩字段（缺失为 None）。不放进 ProbeSummary：接口 v1 的字段是封闭的。"""
-    v = main_video(probe.get("streams") or []) or {}
-    return {k: v.get(k) for k in ("color_primaries", "color_transfer", "color_space")}
-
-
-def color_problems(colors, dynamic_range):
-    """三项必须和目标完全一致；缺失、unknown、GBR、错配都算不合格。"""
-    labels = {"color_primaries": "原色", "color_transfer": "传递特性", "color_space": "矩阵"}
-    problems = []
-    for k, want in TARGET_COLORS[dynamic_range].items():
-        got = (colors or {}).get(k)
-        if got != want:
-            problems.append("%s %s，要 %s" % (labels[k], got if got else "缺失", want))
-    return problems
-
-
 def dovi_info(v):
     for sd in (v or {}).get("side_data_list") or []:
         if "dv_profile" in sd:
@@ -742,8 +721,10 @@ def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs,
              "-bitrate_mode", vt["rate_control"], "-b:v", "%dk" % vt["bitrate_kbps"]]
     if enc.get("tag"):
         args += ["-tag:v", enc["tag"]]
-    args += color_args(vt["dynamic_range"])
     args += list(enc.get("extra_args") or [])
+    # 色彩标记显式写死（M-775）：不写的话 c2.qti.hevc.encoder 自己定，平常是 smpte170m / 原色 unknown / 矩阵 GBR，
+    # 偶尔会写成 smpte2084（E08、E09 因此被判成 HDR10）。放在 extra_args 后面，同名参数以这里为准。
+    args += list(COLOR_ARGS[vt["dynamic_range"]])
     if a is not None:
         channels = min(int(at["channels"]), int(a.get("channels") or at["channels"]))
         args += ["-c:a", "aac", "-b:a", "%dk" % at["bitrate_kbps"], "-ac", str(channels)]
@@ -760,37 +741,78 @@ def estimate_bytes(target, duration_s):
     return tow_api.estimate_output_bytes(target, duration_s)
 
 
-def verify_output(summary, target, source_duration, vcfg, colors):
-    """成品是否符合目标规格；返回问题列表（空 = 通过）。colors 来自 output_colors(成品 ffprobe)。"""
+def color_of(probe):
+    """ffprobe JSON -> 主视频流的色彩标记（原色 / 传递特性 / 矩阵），给 verify_output 用。
+    不放进 ProbeSummary：接口 v1 的 video 不允许多余字段，旧调度服务会拒。"""
+    v = main_video(probe.get("streams") or []) or {}
+    return {"primaries": v.get("color_primaries"), "transfer": v.get("color_transfer"),
+            "matrix": v.get("color_space")}
+
+
+def _color_problems(color, dynamic_range):
+    """色彩标记不对的问题，按 (错误码, 说明) 给出。矩阵 GBR、原色 unknown 不管目标是什么都不合格。"""
+    want = COLOR_WANT[dynamic_range]
+    got = {k: (color or {}).get(k) or None for k in ("primaries", "transfer", "matrix")}
+    gbr = (got["matrix"] or "").lower() == "gbr"
+    unknown = (got["primaries"] or "unknown").lower() in ("unknown", "unspecified")
+    problems = []
+    if gbr:
+        problems.append(("verify_color_gbr", "矩阵是 GBR（编码器没按参数写色彩标记），要 %s" % want["matrix"]))
+    if unknown:
+        problems.append(("verify_color_unknown", "原色是 %s（没有色彩标记），要 %s" % (got["primaries"] or "缺失", want["primaries"])))
+    for key, label in (("primaries", "原色"), ("transfer", "传递特性"), ("matrix", "矩阵")):
+        if (key == "matrix" and gbr) or (key == "primaries" and unknown) or got[key] == want[key]:
+            continue
+        what = "%s %s，要 %s" % (label, got[key] or "缺失", want[key])
+        if key == "transfer" and dynamic_range == "sdr" and got[key] == "smpte2084":
+            what += "（成品被标成了 HDR10）"
+        elif key == "transfer" and dynamic_range == "hdr10":
+            what += "（不是 HDR10）"
+        problems.append(("verify_color_mismatch", what))
+    return problems
+
+
+def verify_output(summary, target, source_duration, vcfg, color):
+    """成品是否符合目标规格；返回 [(错误码, 说明)]（空 = 通过）。
+    color 是 color_of(成品的 ffprobe)。色彩问题的错误码是 verify_color_*，其他问题是 verify_failed；
+    任务失败时用 failure_code() 挑一个。"""
     problems = []
     vt, at = target["video"], target["audio"]
     v = summary["video"]
+
+    def bad(msg):
+        problems.append((VERIFY_FAILED, msg))
+
     if v["codec"] != vt["codec"]:
-        problems.append("视频编码 %s，要 %s" % (v["codec"], vt["codec"]))
+        bad("视频编码 %s，要 %s" % (v["codec"], vt["codec"]))
     want_profile = {"main10": "main 10", "main": "main", "high": "high"}[vt["profile"]]
     if (v["profile"] or "").lower() != want_profile:
-        problems.append("profile %s，要 %s" % (v["profile"], vt["profile"]))
+        bad("profile %s，要 %s" % (v["profile"], vt["profile"]))
     if v["level"] is None or float(v["level"]) > float(vt["level"]) + 1e-9:
-        problems.append("level %s，上限 %s" % (v["level"], vt["level"]))
+        bad("level %s，上限 %s" % (v["level"], vt["level"]))
     if v["width"] <= 0 or v["width"] > vt["max_width"] or v["height"] <= 0 or v["height"] > vt["max_height"]:
-        problems.append("分辨率 %dx%d，上限 %dx%d" % (v["width"], v["height"], vt["max_width"], vt["max_height"]))
-    if vt["dynamic_range"] == "hdr10" and not v["hdr10"]:
-        problems.append("不是 HDR10（color_transfer=%s）" % v["color_transfer"])
-    if vt["dynamic_range"] == "sdr" and v["hdr10"]:
-        problems.append("要 SDR，成品是 HDR10")
-    problems += color_problems(colors, vt["dynamic_range"])
+        bad("分辨率 %dx%d，上限 %dx%d" % (v["width"], v["height"], vt["max_width"], vt["max_height"]))
+    problems += _color_problems(color, vt["dynamic_range"])
     auds = summary["audio"]
     if not auds:
-        problems.append("没有音轨")
+        bad("没有音轨")
     else:
         if auds[0]["codec"] != at["codec"]:
-            problems.append("音频编码 %s，要 %s" % (auds[0]["codec"], at["codec"]))
+            bad("音频编码 %s，要 %s" % (auds[0]["codec"], at["codec"]))
         if (auds[0]["channels"] or 0) > at["channels"]:
-            problems.append("声道 %s，上限 %s" % (auds[0]["channels"], at["channels"]))
+            bad("声道 %s，上限 %s" % (auds[0]["channels"], at["channels"]))
     tol = max(float(vcfg["duration_tolerance_s"]), float(vcfg["duration_tolerance_ratio"]) * source_duration)
     if abs(summary["duration_s"] - source_duration) > tol:
-        problems.append("时长 %.1fs，原片 %.1fs（容差 %.1fs）" % (summary["duration_s"], source_duration, tol))
+        bad("时长 %.1fs，原片 %.1fs（容差 %.1fs）" % (summary["duration_s"], source_duration, tol))
     return problems
+
+
+def failure_code(problems):
+    """校验不过时任务的错误码：有色彩问题就用第一条色彩问题的码（GBR > unknown > 不一致），否则 verify_failed。"""
+    for code, _ in problems:
+        if code != VERIFY_FAILED:
+            return code
+    return VERIFY_FAILED
 
 
 def parse_progress_line(line, state):
@@ -1392,9 +1414,9 @@ class Worker:
             if out_probe is None:
                 raise JobFailure("verify_failed", "ffprobe 读不了成品", True)
             summary = summarize(out_probe, os.path.getsize(part))
-            problems = verify_output(summary, target, duration, self.cfg["verify"], output_colors(out_probe))
+            problems = verify_output(summary, target, duration, self.cfg["verify"], color_of(out_probe))
             if problems:
-                raise JobFailure("verify_failed", "; ".join(problems), True)
+                raise JobFailure(failure_code(problems), "; ".join(m for _, m in problems), True)
             self._guard(job["id"], force=True)      # ffprobe 读大文件可能要一阵
 
             # ---- 外挂字幕（先放在成品旁边：path 方式就是最终位置，upload 方式是暂存目录）

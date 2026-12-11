@@ -343,7 +343,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "机器可读。常见值：unauthorized, forbidden, draining, bad_request, not_found, fenced, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, source_changed, source_unreachable, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, stalled, verify_failed, upload_failed, thermal, battery_low, device_stale, preempted, worker_lost, worker_restarted, cancelled, internal"
+            "description": "机器可读。常见值：unauthorized, forbidden, draining, bad_request, not_found, fenced, id_conflict, unsupported_target, unsupported_source, busy, unhealthy, source_missing, source_changed, source_unreachable, path_not_allowed, path_not_mapped, output_exists, output_busy, no_space, ffmpeg_failed, stalled, verify_failed, verify_color_gbr, verify_color_unknown, verify_color_mismatch, upload_failed, thermal, battery_low, device_stale, preempted, worker_lost, worker_restarted, cancelled, internal"
           },
           "message": {"type": "string"},
           "retryable": {"type": "boolean"}

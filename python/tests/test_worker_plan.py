@@ -11,6 +11,11 @@ import worker_fixture
 
 CFG = tow_worker.merge(tow_worker.DEFAULT_CONFIG, {"ffmpeg": ["ffmpeg"]})
 TARGET = worker_fixture.hdr_request("x", "/m/a.mkv", "a - 2160p HEVC HDR10")["target"]
+SDR_TARGET = copy.deepcopy(TARGET)
+SDR_TARGET["video"].update(dynamic_range="sdr", profile="main", level="4.1", max_width=1920, max_height=1080,
+                           bitrate_kbps=10000)
+HDR10_COLOR = {"primaries": "bt2020", "transfer": "smpte2084", "matrix": "bt2020nc"}
+SDR_COLOR = {"primaries": "bt709", "transfer": "bt709", "matrix": "bt709"}
 
 
 def flag(args, name):
@@ -38,30 +43,6 @@ class FfmpegArgs(unittest.TestCase):
         self.assertNotIn("-vf", args)
         self.assertNotIn("-movflags", args)
 
-    def test_hdr10_color_flags(self):
-        args = tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", [])
-        self.assertEqual(flag(args, "-color_primaries"), "bt2020")
-        self.assertEqual(flag(args, "-color_trc"), "smpte2084")
-        self.assertEqual(flag(args, "-colorspace"), "bt2020nc")
-        self.assertNotIn("-color_range", args)
-        self.assertEqual(flag(args, "-codec_name"), "c2.qti.hevc.encoder.hdr")
-        # 色彩参数是视频输出选项：在 -i 之后、成品路径之前
-        self.assertLess(args.index("-i"), args.index("-color_primaries"))
-        self.assertLess(args.index("-colorspace"), args.index("/m/o.part"))
-
-    def test_sdr_color_flags(self):
-        t = copy.deepcopy(TARGET)
-        t["video"].update(dynamic_range="sdr", profile="main", level="4.1", max_width=1920, max_height=1080, bitrate_kbps=10000)
-        # 原片没写色彩信息（M-747 的情况）也照样写死 bt709
-        probe = worker_fixture.source_probe(width=1920, height=1080, transfer=None)
-        args = tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", probe, t, "/m/o.part", [])
-        self.assertEqual(flag(args, "-color_primaries"), "bt709")
-        self.assertEqual(flag(args, "-color_trc"), "bt709")
-        self.assertEqual(flag(args, "-colorspace"), "bt709")
-        self.assertEqual(flag(args, "-color_range"), "tv")
-        self.assertEqual(flag(args, "-codec_name"), "c2.qti.hevc.encoder")
-        self.assertLess(args.index("-color_range"), args.index("/m/o.part"))
-
     def test_sdr_uses_sdr_encoder(self):
         t = copy.deepcopy(TARGET)
         t["video"].update(dynamic_range="sdr", profile="main", level="4.1", max_width=1920, max_height=1080, bitrate_kbps=10000)
@@ -69,6 +50,49 @@ class FfmpegArgs(unittest.TestCase):
         args = tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", probe, t, "/m/o.part", [])
         self.assertEqual(flag(args, "-codec_name"), "c2.qti.hevc.encoder")
         self.assertEqual(flag(args, "-level:v"), "h4.1")
+
+    def test_hdr10_color_tags(self):
+        args = tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", [])
+        self.assertEqual(flag(args, "-color_primaries"), "bt2020")
+        self.assertEqual(flag(args, "-color_trc"), "smpte2084")
+        self.assertEqual(flag(args, "-colorspace"), "bt2020nc")
+        self.assertNotIn("-color_range", args)
+        # HDR 编码器配置保留
+        self.assertEqual(flag(args, "-codec_name"), "c2.qti.hevc.encoder.hdr")
+        self.assertEqual(flag(args, "-profile:v"), "main10")
+        # 色彩参数是成品（mp4）的输出参数：在成品路径之前
+        self.assertLess(args.index("-color_trc"), args.index("/m/o.part"))
+
+    def test_sdr_color_tags(self):
+        args = tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", worker_fixture.source_probe(transfer="bt709"), SDR_TARGET,
+                                            "/m/o.part", [])
+        self.assertEqual(flag(args, "-color_primaries"), "bt709")
+        self.assertEqual(flag(args, "-color_trc"), "bt709")
+        self.assertEqual(flag(args, "-colorspace"), "bt709")
+        self.assertEqual(flag(args, "-color_range"), "tv")
+        self.assertNotIn("smpte2084", args)
+        self.assertNotIn("bt2020", args)
+
+    def test_sdr_color_tags_when_source_has_no_color_info(self):
+        # M-747 的原片没写色彩信息：照样按目标写死 bt709（M-774）
+        args = tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", worker_fixture.source_probe(transfer=None), SDR_TARGET,
+                                            "/m/o.part", [])
+        self.assertEqual([flag(args, f) for f in ("-color_primaries", "-color_trc", "-colorspace", "-color_range")],
+                         ["bt709", "bt709", "bt709", "tv"])
+
+    def test_color_tags_override_extra_args(self):
+        # 配置里的 extra_args 写了别的色彩参数时，ffmpeg 以最后一次为准，所以目标规格的色彩参数要在后面
+        cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {"extra_args": ["-color_trc", "smpte170m"]}}})
+        args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(transfer="bt709"), SDR_TARGET,
+                                            "/m/o.part", [])
+        trc = [args[i + 1] for i, a in enumerate(args) if a == "-color_trc"]
+        self.assertEqual(trc, ["smpte170m", "bt709"])
+
+    def test_color_tags_not_on_subtitle_outputs(self):
+        subs = [{"index": 3, "path": "/m/o.chi.srt", "format": "srt", "language": "chi"}]
+        args = tow_worker.build_ffmpeg_args(CFG, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", subs)
+        self.assertEqual(args.count("-color_primaries"), 1)
+        self.assertNotIn("-color_primaries", args[args.index("/m/o.part"):])
 
     def test_scales_only_when_over_limit(self):
         probe = worker_fixture.source_probe(width=4096, height=2160)
@@ -166,29 +190,34 @@ class SourceCheck(unittest.TestCase):
             tow_worker.check_source(worker_fixture.source_probe(), t)
 
 
-HDR_COLORS = {"color_primaries": "bt2020", "color_transfer": "smpte2084", "color_space": "bt2020nc"}
-SDR_COLORS = {"color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709"}
-
-
-def good_hdr_summary():
-    return {"container": "mp4", "duration_s": 120.0, "size_bytes": 1,
-            "video": {"codec": "hevc", "profile": "Main 10", "level": "5.1", "width": 3840, "height": 1608,
-                      "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084", "hdr10": True, "bitrate_kbps": 35000},
-            "audio": [{"codec": "aac", "channels": 6, "language": "chi"}]}
-
-
 class Verify(unittest.TestCase):
     def good(self):
-        return good_hdr_summary()
+        return {"container": "mp4", "duration_s": 120.0, "size_bytes": 1,
+                "video": {"codec": "hevc", "profile": "Main 10", "level": "5.1", "width": 3840, "height": 1608,
+                          "pix_fmt": "yuv420p10le", "color_transfer": "smpte2084", "hdr10": True, "bitrate_kbps": 35000},
+                "audio": [{"codec": "aac", "channels": 6, "language": "chi"}]}
 
-    def check(self, mutate, colors=None):
+    def good_sdr(self):
+        s = self.good()
+        s["video"].update(profile="Main", level="4.1", width=1920, height=800, pix_fmt="yuv420p",
+                          color_transfer="bt709", hdr10=False)
+        return s
+
+    def check(self, mutate, color=None):
         s = self.good()
         mutate(s)
-        return tow_worker.verify_output(s, TARGET, 120.0, tow_worker.DEFAULT_CONFIG["verify"],
-                                        dict(HDR_COLORS) if colors is None else colors)
+        return tow_worker.verify_output(s, TARGET, 120.0, tow_worker.DEFAULT_CONFIG["verify"], color or HDR10_COLOR)
+
+    def check_color(self, target, color, summary=None):
+        s = summary or (self.good() if target is TARGET else self.good_sdr())
+        return tow_worker.verify_output(s, target, 120.0, tow_worker.DEFAULT_CONFIG["verify"], color)
+
+    def codes(self, problems):
+        return [c for c, _ in problems]
 
     def test_good(self):
         self.assertEqual(self.check(lambda s: None), [])
+        self.assertEqual(self.check_color(SDR_TARGET, SDR_COLOR), [])
 
     def test_each_problem(self):
         cases = [
@@ -197,102 +226,100 @@ class Verify(unittest.TestCase):
             lambda s: s["video"].update(level="6.1"),
             lambda s: s["video"].update(level=None),
             lambda s: s["video"].update(width=4096),
-            lambda s: s["video"].update(hdr10=False, color_transfer="bt709"),
             lambda s: s.update(audio=[]),
             lambda s: s["audio"][0].update(codec="ac3"),
             lambda s: s["audio"][0].update(channels=8),
             lambda s: s.update(duration_s=100.0),
         ]
         for i, c in enumerate(cases):
-            self.assertTrue(self.check(c), "case %d" % i)
+            problems = self.check(c)
+            self.assertEqual(self.codes(problems), ["verify_failed"], "case %d" % i)
+            self.assertEqual(tow_worker.failure_code(problems), "verify_failed", "case %d" % i)
+
+    def test_sdr_requires_bt709_on_all_three(self):
+        for key in ("primaries", "transfer", "matrix"):
+            color = dict(SDR_COLOR, **{key: "bt2020nc" if key == "matrix" else "bt2020" if key == "primaries" else "smpte170m"})
+            problems = self.check_color(SDR_TARGET, color)
+            self.assertEqual(self.codes(problems), ["verify_color_mismatch"], key)
+
+    def test_sdr_tagged_smpte2084_rejected(self):
+        # E08、E09：SDR 目标，成品传递特性被写成 smpte2084
+        problems = self.check_color(SDR_TARGET, dict(SDR_COLOR, transfer="smpte2084"))
+        self.assertEqual(self.codes(problems), ["verify_color_mismatch"])
+        self.assertIn("smpte2084", problems[0][1])
+        self.assertIn("HDR10", problems[0][1])
+        self.assertEqual(tow_worker.failure_code(problems), "verify_color_mismatch")
+
+    def test_hdr10_requires_bt2020_smpte2084_bt2020nc(self):
+        for key, wrong in (("primaries", "bt709"), ("transfer", "bt709"), ("matrix", "bt2020c")):
+            problems = self.check_color(TARGET, dict(HDR10_COLOR, **{key: wrong}))
+            self.assertEqual(self.codes(problems), ["verify_color_mismatch"], key)
+        problems = self.check_color(TARGET, dict(HDR10_COLOR, transfer="arib-std-b67"))
+        self.assertIn("不是 HDR10", problems[0][1])
+
+    def test_gbr_matrix_rejected_for_any_target(self):
+        for target, ok in ((SDR_TARGET, SDR_COLOR), (TARGET, HDR10_COLOR)):
+            problems = self.check_color(target, dict(ok, matrix="gbr"))
+            self.assertEqual(self.codes(problems), ["verify_color_gbr"])
+            self.assertEqual(tow_worker.failure_code(problems), "verify_color_gbr")
+
+    def test_unknown_primaries_rejected_for_any_target(self):
+        for target, ok in ((SDR_TARGET, SDR_COLOR), (TARGET, HDR10_COLOR)):
+            for prim in ("unknown", "unspecified", None):
+                problems = self.check_color(target, dict(ok, primaries=prim))
+                self.assertEqual(self.codes(problems), ["verify_color_unknown"], (prim, target["video"]["dynamic_range"]))
+
+    def test_missing_tags_rejected(self):
+        problems = self.check_color(SDR_TARGET, {})
+        self.assertEqual(self.codes(problems), ["verify_color_unknown", "verify_color_mismatch", "verify_color_mismatch"])
+        self.assertTrue(all("缺失" in m for _, m in problems))
+        self.assertEqual(self.codes(self.check_color(SDR_TARGET, None))[0], "verify_color_unknown")
+
+    def test_encoder_default_tags(self):
+        # 不传色彩参数时 c2.qti.hevc.encoder 写的：原色 unknown、smpte170m、GBR —— 三条都报，错误码取 GBR
+        problems = self.check_color(SDR_TARGET, {"primaries": "unknown", "transfer": "smpte170m", "matrix": "gbr"})
+        self.assertEqual(self.codes(problems), ["verify_color_gbr", "verify_color_unknown", "verify_color_mismatch"])
+        self.assertEqual(tow_worker.failure_code(problems), "verify_color_gbr")
+        problems = self.check_color(SDR_TARGET, {"primaries": "unknown", "transfer": "bt709", "matrix": "bt709"})
+        self.assertEqual(tow_worker.failure_code(problems), "verify_color_unknown")
+
+    def test_color_code_wins_over_generic(self):
+        problems = self.check(lambda s: s["video"].update(level="6.1"), color=dict(HDR10_COLOR, matrix="gbr"))
+        self.assertEqual(self.codes(problems), ["verify_failed", "verify_color_gbr"])
+        self.assertEqual(tow_worker.failure_code(problems), "verify_color_gbr")
+        self.assertEqual(tow_worker.failure_code([]), "verify_failed")
+
+    def test_color_of_reads_ffprobe_fields(self):
+        probe = {"streams": [{"index": 0, "codec_type": "video", "codec_name": "hevc", "color_primaries": "bt709",
+                              "color_transfer": "bt709", "color_space": "bt709", "color_range": "tv"}]}
+        self.assertEqual(tow_worker.color_of(probe), SDR_COLOR)
+        self.assertEqual(tow_worker.color_of({"streams": []}), {"primaries": None, "transfer": None, "matrix": None})
+
+    def test_color_of_skips_cover_art(self):
+        probe = {"streams": [{"index": 0, "codec_type": "video", "disposition": {"attached_pic": 1}, "color_primaries": "bt709"},
+                             {"index": 1, "codec_type": "video", "disposition": {}, "color_primaries": "bt2020",
+                              "color_transfer": "smpte2084", "color_space": "bt2020nc"}]}
+        self.assertEqual(tow_worker.color_of(probe), HDR10_COLOR)
+
+    def test_each_tag_missing_or_unknown_fails(self):
+        # M-774：任意一项缺失、None、unknown 都不合格（两种目标、三项逐项）
+        for target, good in ((SDR_TARGET, SDR_COLOR), (TARGET, HDR10_COLOR)):
+            for key in good:
+                missing = dict(good)
+                del missing[key]
+                for name, color in (("missing", missing), ("none", dict(good, **{key: None})),
+                                    ("unknown", dict(good, **{key: "unknown"}))):
+                    codes = self.codes(self.check_color(target, color))
+                    self.assertTrue(codes, "%s %s %s" % (target["video"]["dynamic_range"], key, name))
+                    self.assertTrue(all(c.startswith("verify_color_") for c in codes), codes)
 
     def test_duration_tolerance_scales(self):
         s = self.good()
         s["duration_s"] = 10000.0 + 40
-        vcfg = tow_worker.DEFAULT_CONFIG["verify"]
-        self.assertEqual(tow_worker.verify_output(s, TARGET, 10000.0, vcfg, HDR_COLORS), [])
+        cfg = tow_worker.DEFAULT_CONFIG["verify"]
+        self.assertEqual(tow_worker.verify_output(s, TARGET, 10000.0, cfg, HDR10_COLOR), [])
         s["duration_s"] = 10000.0 + 60
-        self.assertTrue(tow_worker.verify_output(s, TARGET, 10000.0, vcfg, HDR_COLORS))
-
-
-class VerifyColors(unittest.TestCase):
-    """M-774：三项色彩字段（原色 / 传递特性 / 矩阵）都要和目标一致。"""
-
-    def sdr_case(self):
-        t = copy.deepcopy(TARGET)
-        t["video"].update(dynamic_range="sdr", profile="main", level="4.1", max_width=1920, max_height=1080, bitrate_kbps=10000)
-        s = {"container": "mp4", "duration_s": 120.0, "size_bytes": 1,
-             "video": {"codec": "hevc", "profile": "Main", "level": "4.1", "width": 1920, "height": 1080,
-                       "pix_fmt": "yuv420p", "color_transfer": "bt709", "hdr10": False, "bitrate_kbps": 10000},
-             "audio": [{"codec": "aac", "channels": 6, "language": "chi"}]}
-        return s, t
-
-    def hdr_case(self):
-        return good_hdr_summary(), TARGET
-
-    def run_case(self, case, colors):
-        s, t = case
-        s["video"]["color_transfer"] = colors.get("color_transfer")
-        s["video"]["hdr10"] = colors.get("color_transfer") == "smpte2084"
-        return tow_worker.verify_output(s, t, 120.0, tow_worker.DEFAULT_CONFIG["verify"], colors)
-
-    def bad_variants(self, good):
-        keys = list(good)
-        out = []
-        for k in keys:
-            missing = dict(good)
-            del missing[k]
-            out.append(("missing " + k, missing))
-            out.append(("none " + k, dict(good, **{k: None})))
-            out.append(("unknown " + k, dict(good, **{k: "unknown"})))
-        out.append(("all missing", {}))
-        out.append(("gbr matrix", dict(good, color_space="gbr")))
-        return out
-
-    def test_sdr_all_three_bt709_passes(self):
-        self.assertEqual(self.run_case(self.sdr_case(), dict(SDR_COLORS)), [])
-
-    def test_hdr10_all_three_pass(self):
-        self.assertEqual(self.run_case(self.hdr_case(), dict(HDR_COLORS)), [])
-
-    def test_sdr_missing_unknown_gbr_fail(self):
-        for name, colors in self.bad_variants(SDR_COLORS):
-            self.assertTrue(self.run_case(self.sdr_case(), colors), name)
-
-    def test_hdr10_missing_unknown_gbr_fail(self):
-        for name, colors in self.bad_variants(HDR_COLORS):
-            self.assertTrue(self.run_case(self.hdr_case(), colors), name)
-
-    def test_encoder_default_tags_fail_sdr(self):
-        # c2.qti.hevc.encoder 不给参数时的平时标记（M-747 运维-home 实测）
-        colors = {"color_primaries": "unknown", "color_transfer": "smpte170m", "color_space": "gbr"}
-        problems = self.run_case(self.sdr_case(), colors)
-        self.assertEqual(len(problems), 3, problems)
-
-    def test_mismatch_fails(self):
-        # SDR 目标被标成 HDR10（M-747 重启后两次出现）
-        self.assertTrue(self.run_case(self.sdr_case(), dict(HDR_COLORS)))
-        # HDR10 目标被标成 bt709
-        self.assertTrue(self.run_case(self.hdr_case(), dict(SDR_COLORS)))
-        # 单项错配
-        for k, wrong in (("color_primaries", "bt2020"), ("color_transfer", "smpte170m"), ("color_space", "bt470bg")):
-            self.assertTrue(self.run_case(self.sdr_case(), dict(SDR_COLORS, **{k: wrong})), k)
-        for k, wrong in (("color_primaries", "bt709"), ("color_transfer", "arib-std-b67"), ("color_space", "bt2020c")):
-            self.assertTrue(self.run_case(self.hdr_case(), dict(HDR_COLORS, **{k: wrong})), k)
-
-    def test_problem_message_names_field(self):
-        problems = self.run_case(self.sdr_case(), dict(SDR_COLORS, color_space="gbr", color_primaries=None))
-        text = "; ".join(problems)
-        self.assertIn("矩阵 gbr，要 bt709", text)
-        self.assertIn("原色 缺失，要 bt709", text)
-
-    def test_output_colors_reads_main_video_stream(self):
-        probe = {"streams": [{"index": 0, "codec_type": "video", "disposition": {"attached_pic": 1},
-                              "color_primaries": "bt709"},
-                             {"index": 1, "codec_type": "video", "disposition": {}, "color_primaries": "bt2020",
-                              "color_transfer": "smpte2084"}]}
-        self.assertEqual(tow_worker.output_colors(probe),
-                         {"color_primaries": "bt2020", "color_transfer": "smpte2084", "color_space": None})
+        self.assertTrue(tow_worker.verify_output(s, TARGET, 10000.0, cfg, HDR10_COLOR))
 
 
 class Misc(unittest.TestCase):
