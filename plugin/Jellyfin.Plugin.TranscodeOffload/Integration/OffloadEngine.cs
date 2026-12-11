@@ -153,10 +153,16 @@ public sealed class OffloadEngine : IDisposable
             });
 
             var submitted = 0;
+            var libraryPaths = new List<string>(items.Count);
             _serviceDraining = false;
             for (var i = 0; i < items.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
+                if (!string.IsNullOrEmpty(items[i].Path))
+                {
+                    libraryPaths.Add(items[i].Path);
+                }
+
                 if (items[i] is Video video)
                 {
                     try
@@ -181,6 +187,8 @@ public sealed class OffloadEngine : IDisposable
                 progress?.Report((i + 1) * 100.0 / Math.Max(1, items.Count));
             }
 
+            // 整轮跑完才清（中途取消会在上面抛出，走不到这里）：文件已删、Jellyfin 已移除条目的「待人工」标记（M-816）
+            PruneMissingFlags(libraryPaths);
             Ledger.Save();
             _logger.LogInformation("离线转码扫描：{Total} 个条目，新提交 {Count} 个", items.Count, submitted);
             return submitted;
@@ -188,6 +196,32 @@ public sealed class OffloadEngine : IDisposable
         finally
         {
             _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 「待人工」标记只在扫描评估到 Jellyfin 现有条目时才写或清；文件删掉、Jellyfin 扫库把条目移除后，扫描再也走不到那个路径，
+    /// 标记会一直留着（M-816）。整轮扫描后按 <see cref="MissingFlagPruner"/> 的条件清掉：Jellyfin 这一轮没有这个路径、文件明确不存在、
+    /// 上一级读得到的目录列出来不含它（读不了、空目录、NAS 挂载断了都不清）。
+    /// </summary>
+    private void PruneMissingFlags(List<string> libraryPaths)
+    {
+        List<string> roots;
+        try
+        {
+            roots = _library.GetVirtualFolders()
+                .SelectMany(f => f.Locations ?? Array.Empty<string>())
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "读不到媒体库根目录，这一轮不清已删除文件的待人工标记");
+            return;
+        }
+
+        foreach (var f in MissingFlagPruner.Prune(Ledger, libraryPaths, roots, new FileSystemProbe()))
+        {
+            _logger.LogInformation("文件已删除、Jellyfin 里也没有这个条目，清掉待人工标记 {Reason}：{Path}", f.Reason, f.Path);
         }
     }
 
