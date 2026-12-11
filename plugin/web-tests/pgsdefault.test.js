@@ -77,7 +77,7 @@ test('没有 localStorage 或不是存储对象：什么也不做', () => {
 });
 
 test('读写抛错（隐私模式、配额满）：不抛出；设置没写成就不留标记，下次再试', () => {
-  const throwingGet = { getItem: () => { throw new Error('SecurityError'); }, setItem: () => {} };
+  const throwingGet = { getItem: () => { throw new Error('SecurityError'); }, setItem: () => {}, removeItem: () => {} };
   assert.equal(pgs.applyDefault(throwingGet), 'unavailable');
 
   const s = memoryStorage();
