@@ -1,5 +1,6 @@
 """worker 运行期行为：温控（降速只上报、过热和硬上限停止，不 SIGSTOP）、看门狗、互斥、亮屏、失败清理、重启、字幕外挂、空间、手动暂停。"""
 
+import copy
 import json
 import os
 import signal
@@ -216,6 +217,40 @@ class WorkerBehaviour(Harness):
         self.assertEqual(done["error"]["code"], "verify_failed")
         self.assertIn("level 6.1", done["error"]["message"])
         self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".mp4") or n.endswith(".part")])
+
+    def test_color_tags_wrong_fails_with_color_code(self):
+        # M-775：编码器没按参数写色彩标记（矩阵 GBR）→ 校验不过，错误码能看出原因，可重试，不留成品
+        self.env.set_ctl(color_override={"color_space": "gbr"})
+        _, _, req = self.submit()
+        done = self.wait(req["id"])
+        self.assertEqual(done["state"], "failed")
+        self.assertEqual(done["error"]["code"], "verify_color_gbr")
+        self.assertTrue(done["error"]["retryable"])
+        self.assertIn("GBR", done["error"]["message"])
+        self.assertFalse([n for n in os.listdir(self.dir_of(req)) if n.endswith(".mp4") or n.endswith(".part")])
+
+    def test_sdr_tagged_smpte2084_fails(self):
+        # E08、E09：SDR 目标的成品被标成 smpte2084
+        self.env.set_ctl(color_override={"color_transfer": "smpte2084"})
+        target = copy.deepcopy(worker_fixture.hdr_request("x", "/x", "x")["target"])
+        target["video"].update(dynamic_range="sdr", profile="main", level="4.1", max_width=1920, max_height=1080,
+                               bitrate_kbps=10000)
+        _, _, req = self.submit(probe=worker_fixture.source_probe(width=1920, height=800, transfer="bt709"), target=target)
+        done = self.wait(req["id"])
+        self.assertEqual(done["error"]["code"], "verify_color_mismatch")
+        self.assertIn("smpte2084", done["error"]["message"])
+
+    def test_sdr_job_passes_bt709_tags(self):
+        target = copy.deepcopy(worker_fixture.hdr_request("x", "/x", "x")["target"])
+        target["video"].update(dynamic_range="sdr", profile="main", level="4.1", max_width=1920, max_height=1080,
+                               bitrate_kbps=10000)
+        _, _, req = self.submit(probe=worker_fixture.source_probe(width=1920, height=800, transfer="bt709"), target=target)
+        done = self.wait(req["id"])
+        self.assertEqual(done["state"], "succeeded", done.get("error"))
+        args = self.env.ffmpeg_calls()[-1]
+        for name, value in (("-color_primaries", "bt709"), ("-color_trc", "bt709"), ("-colorspace", "bt709"),
+                            ("-color_range", "tv")):
+            self.assertEqual(args[args.index(name) + 1], value)
 
     def test_output_exists(self):
         _, _, req = self.submit(extra_files=[("A (2020) - 2160p HEVC HDR10.mp4", "x")])

@@ -27,6 +27,9 @@
 
 **命令从规格生成，不接受外来参数**（照 M-707 实测）：
 `-c:v hevc_mediacodec -codec_name c2.qti.hevc.encoder.hdr -profile:v main10 -level:v h5.1 -bitrate_mode cbr -b:v 35000k -tag:v hvc1 -c:a aac -b:a 384k -ac 6 -map_chapters -1`；
+色彩标记显式写（M-775）：HDR10 `-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc`，
+SDR `-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv`——不写的话 `c2.qti.hevc.encoder` 自己定
+（平常是原色 unknown / smpte170m / 矩阵 GBR，偶尔写成 smpte2084，E08、E09 因此被判成 HDR10）。HDR10 这组参数还没在手机上用 HDR10 原片实测；
 分辨率超上限才缩放；音轨按语言优先级 → 默认轨 → 第一条。编码器名、level 写法在配置 `encoders` 里。
 SDR 用的 `c2.qti.hevc.encoder` **没有实测过**（M-707 只测了 HDR10）。
 
@@ -40,7 +43,9 @@ SDR 用的 `c2.qti.hevc.encoder` **没有实测过**（M-707 只测了 HDR10）�
 - 同名外挂已经存在（例如人工放的 `.zh.srt`）就不覆盖。
 
 **写文件**：先占位 `<成品名>.mp4.part`（`O_EXCL`），ffmpeg 写完后本地 ffprobe 校验（编码、profile、level、分辨率上限、
-HDR10、AAC 声道、时长误差 ≤ max(2s, 0.5%)），通过才改名为 `<成品名>.mp4`。成品已存在 → `output_exists`；
+色彩标记、AAC 声道、时长误差 ≤ max(2s, 0.5%)），通过才改名为 `<成品名>.mp4`。色彩标记要求 SDR 原色 / 传递特性 / 矩阵都是 bt709，
+HDR10 是 bt2020 / smpte2084 / bt2020nc；不合格的错误码：矩阵 GBR → `verify_color_gbr`，原色 unknown（或没有）→ `verify_color_unknown`，
+其他不一致 → `verify_color_mismatch`（同时有几种时按这个顺序取第一个），其他规格问题 → `verify_failed`，都可重试。成品已存在 → `output_exists`；
 别人的 `.part` 两小时内还在变 → `output_busy`（可重试），超过两小时没动当作残留删掉。失败、取消、重启都删掉本任务的 `.part`。
 开跑前按码率估算空间，不够 → `no_space`。
 
