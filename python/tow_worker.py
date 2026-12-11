@@ -1675,10 +1675,8 @@ def main(argv=None):
     tow_api.log("tow-worker %s 监听 %s:%d，存储 %s，ffmpeg %s%s" % (
         cfg["instance"], cfg["listen"], srv.server_address[1], worker.storage_support(), version,
         "，缺编码器 %s" % missing if missing else (("，" + problem) if problem else "")))
-    stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
-    stop.wait()
+    # 不用 threading.Event 等退出：原因见 tow_api.wait_for_exit_signal（M-770）
+    tow_api.wait_for_exit_signal()
     tow_api.log("收到退出信号")
     with worker.lock:
         worker.stopping = True

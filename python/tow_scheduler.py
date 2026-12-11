@@ -32,7 +32,6 @@ import os
 import posixpath
 import re
 import shutil
-import signal
 import sqlite3
 import sys
 import threading
@@ -1396,10 +1395,8 @@ def main(argv=None):
     cfg = load_config(args.config)
     sched, srv = start(cfg)
     tow_api.log("tow-scheduler 监听 %s:%d，worker：%s" % (cfg["listen"], srv.server_address[1], ", ".join(sched.workers)))
-    stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
-    stop.wait()
+    # 不用 threading.Event 等退出：原因见 tow_api.wait_for_exit_signal（M-770）
+    tow_api.wait_for_exit_signal()
     sched.stop_event.set()
     sched.kick.set()
     srv.shutdown()
