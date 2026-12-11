@@ -455,19 +455,8 @@ public sealed class OffloadEngine : IDisposable
                                 waitingForIndex = true;
                             }
 
-                            if (d == LinkDecision.Conflict)
-                            {
-                                Ledger.SetFlag(e.SourcePath, "link_conflict", e.Hits, now);
-                            }
-                            else if (d == LinkDecision.GroupedSourceDefault && !autoSelect)
-                            {
-                                // 开着自动选版本（M-776）时不用手动选，不进待人工（M-811），走下面的完成分支清标记
-                                Ledger.SetFlag(e.SourcePath, JobStateMachine.SourceDefaultCode, e.Hits, now);
-                            }
-                            else if (e.State == EntryState.Done)
-                            {
-                                Ledger.ClearFlag(e.SourcePath);
-                            }
+                            // 开着自动选版本（M-776）时 default_is_source 不进待人工，只清这个原因的标记（M-811）
+                            JobStateMachine.ApplyLinkFlags(Ledger, e, d, autoSelect, now);
 
                             break;
                     }

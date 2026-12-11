@@ -291,13 +291,14 @@ public class JobStateMachineTests
     [Fact]
     public void SourceDefaultHintSaysNoManualPickWhenAutoSelectIsOn()
     {
-        // M-811：开着播放时自动选版本（M-776）时，备注不能再叫人手动选成品
+        // M-811：开着播放时自动选版本（M-776）时，备注说明按开关不算待人工，但不能承诺一定会自动换（取决于客户端和子开关）
         var e = Build.Entry();
         e.State = EntryState.AwaitingLink;
         JobStateMachine.ApplyLink(e, LinkDecision.GroupedSourceDefault, Now, autoSelect: true);
         Assert.Equal((EntryState.Done, "default_is_source", "jellyfin"), (e.State, e.ErrorCode, e.LinkMode));
         Assert.Equal(JobStateMachine.SourceDefaultAutoSelectHint, e.ErrorMessage);
-        Assert.DoesNotContain("手动选成品", e.ErrorMessage);
+        Assert.Contains("取决于客户端和当前开着的子开关", e.ErrorMessage, StringComparison.Ordinal);
+        Assert.DoesNotContain("不用手动选", e.ErrorMessage, StringComparison.Ordinal);
 
         var off = Build.Entry();
         off.State = EntryState.AwaitingLink;

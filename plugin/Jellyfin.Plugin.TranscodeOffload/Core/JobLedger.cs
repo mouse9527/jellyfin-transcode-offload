@@ -236,6 +236,15 @@ public sealed class JobLedger
         }
     }
 
+    /// <summary>只删这个路径上这个原因的标记（同一路径别的原因不动），返回删没删。</summary>
+    public bool ClearFlag(string path, string reason)
+    {
+        lock (_lock)
+        {
+            return _data.Flags.RemoveAll(x => x.Path == path && x.Reason == reason) > 0;
+        }
+    }
+
     public bool HasFlag(string path)
     {
         lock (_lock)

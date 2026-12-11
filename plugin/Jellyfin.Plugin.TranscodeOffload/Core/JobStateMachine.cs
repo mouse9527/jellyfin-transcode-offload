@@ -41,11 +41,13 @@ public static class JobStateMachine
         + "插件改不了这个顺序；按 Owner 决定接受默认播原片，不改原片文件名、不改成品命名：看的时候在版本里手动选成品";
 
     /// <summary>
-    /// 同上，但开着播放时自动选版本（M-776）：不用手动选，所以不算待人工（M-811）。
+    /// 同上，但开着播放时自动选版本（M-776）：按开关口径不算待人工（M-811）。能不能自动换取决于客户端和开着哪个子开关
+    /// （例如只开服务端重排时，Jellyfin Web 12.4 播放带 MediaSourceId，不会自动换），所以不承诺一定不用手选。
     /// </summary>
     public const string SourceDefaultAutoSelectHint =
-        "Jellyfin 按文件名归组，默认排在前面的是原片。已开播放时自动选版本（M-776）：设备能直接放原片就放原片，"
-        + "放不了会自动换成品，不用手动选，不算待人工";
+        "Jellyfin 按文件名归组，默认排在前面的是原片。已开播放时自动选版本（M-776），按开关不算待人工；"
+        + "能不能自动换成品取决于客户端和当前开着的子开关（例如只开服务端重排时，网页播放不会自动换）。"
+        + "没自动换、原片又放不了时，在版本里手动选成品";
 
     public const string SourceDefaultCode = "default_is_source";
 
@@ -240,7 +242,7 @@ public static class JobStateMachine
         e.ErrorMessage = "Jellyfin ffprobe 校验不过：" + string.Join("; ", problems);
     }
 
-    /// <param name="autoSelect">播放时自动选版本（M-776）开着：<c>default_is_source</c> 的说明改成「不用手动选」。</param>
+    /// <param name="autoSelect">播放时自动选版本（M-776）开着：<c>default_is_source</c> 的说明改成「按开关不算待人工，能不能自动换取决于客户端和开关」。</param>
     public static void ApplyLink(LedgerEntry e, LinkDecision d, DateTime now, bool autoSelect = false)
     {
         e.UpdatedUtc = now;
@@ -285,8 +287,36 @@ public static class JobStateMachine
     }
 
     /// <summary>
+    /// 挂版本（跟踪里的 AwaitingLink）判定之后改「待人工」标记：归组冲突加 <c>link_conflict</c>；默认播原片时，
+    /// 自动选版本（M-776）关着加 <c>default_is_source</c>，开着只清这个路径上的 <c>default_is_source</c>（M-811，
+    /// 同一路径别的原因，例如 <c>no_stream_info</c>，不能被顺手删掉）；其余完成的按原来的口径清掉这个路径的标记。
+    /// </summary>
+    public static void ApplyLinkFlags(JobLedger ledger, LedgerEntry e, LinkDecision d, bool autoSelect, DateTime now)
+    {
+        switch (d)
+        {
+            case LinkDecision.Conflict:
+                ledger.SetFlag(e.SourcePath, "link_conflict", e.Hits, now);
+                break;
+            case LinkDecision.GroupedSourceDefault when autoSelect:
+                ledger.ClearFlag(e.SourcePath, SourceDefaultCode);
+                break;
+            case LinkDecision.GroupedSourceDefault:
+                ledger.SetFlag(e.SourcePath, SourceDefaultCode, e.Hits, now);
+                break;
+            default:
+                if (e.State == EntryState.Done)
+                {
+                    ledger.ClearFlag(e.SourcePath);
+                }
+
+                break;
+        }
+    }
+
+    /// <summary>
     /// 「待人工」里 <c>default_is_source</c> 的去留跟着自动选版本（M-776）的开关走（M-811）：
-    /// 开着时删掉这类标记、完成单上的说明改成「不用手动选」；关掉后按原来的口径重新列进待人工、说明换回「手动选成品」。
+    /// 开着时删掉这类标记、完成单上的说明改成「按开关不算待人工、能不能自动换取决于客户端和开关」；关掉后按原来的口径重新列进待人工、说明换回「手动选成品」。
     /// 只动完成且带 <c>default_is_source</c> 的单子和这个原因的标记，不改判定规则，也不动别的标记。返回改了几处（0 = 不用存）。
     /// </summary>
     public static int SyncSourceDefaultFlags(JobLedger ledger, bool autoSelect, DateTime now)
