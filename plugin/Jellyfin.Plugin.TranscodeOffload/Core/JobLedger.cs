@@ -235,4 +235,21 @@ public sealed class JobLedger
             _data.Flags.RemoveAll(x => x.Path == path);
         }
     }
+
+    public bool HasFlag(string path)
+    {
+        lock (_lock)
+        {
+            return _data.Flags.Any(x => x.Path == path);
+        }
+    }
+
+    /// <summary>删掉某个原因的全部标记，返回删了几条。</summary>
+    public int ClearFlagsWithReason(string reason)
+    {
+        lock (_lock)
+        {
+            return _data.Flags.RemoveAll(x => x.Reason == reason);
+        }
+    }
 }

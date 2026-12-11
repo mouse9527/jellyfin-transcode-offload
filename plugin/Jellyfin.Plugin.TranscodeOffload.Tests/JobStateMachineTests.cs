@@ -258,6 +258,54 @@ public class JobStateMachineTests
     }
 
     [Fact]
+    public void RequeuedAfterAbortDropsTheStaleProgress()
+    {
+        // M-811：中止后重新排队不续转；调度服务排队时还带着上次那一刻的进度（5.6%），插件不能照抄
+        var e = Build.Entry();
+        JobStateMachine.ApplyRemote(e, Remote("running"), Now, 2);
+        Assert.Equal(42.5, e.Percent);
+
+        var requeued = Remote("queued", new ErrorBody { Code = "thermal", Message = "CPU 88℃", Retryable = true });
+        requeued.Progress = new JobProgress { Percent = 5.6, Speed = 1.1, EtaSeconds = 2700, Throttle = "reduced", PausedSeconds = 30 };
+        requeued.AssignedTo = null;
+        JobStateMachine.ApplyRemote(e, requeued, Now.AddMinutes(3), 2);
+
+        Assert.Equal((EntryState.Submitted, "queued"), (e.State, e.RemoteState));
+        Assert.Null(e.Percent);
+        Assert.Null(e.Speed);
+        Assert.Null(e.EtaSeconds);
+        Assert.Null(e.Throttle);
+        Assert.Null(e.PausedSeconds);
+        Assert.Null(e.UploadPercent);
+        Assert.Null(e.Phase);
+        Assert.Equal(("thermal", "CPU 88℃"), (e.LastAbortCode, e.LastAbortMessage));
+        Assert.Null(e.ErrorCode);
+
+        // 重派后从 0% 重新开始报
+        var again = Remote("running", new ErrorBody { Code = "thermal", Message = "CPU 88℃", Retryable = true });
+        again.Progress = new JobProgress { Percent = 0.4 };
+        JobStateMachine.ApplyRemote(e, again, Now.AddMinutes(5), 2);
+        Assert.Equal(0.4, e.Percent);
+    }
+
+    [Fact]
+    public void SourceDefaultHintSaysNoManualPickWhenAutoSelectIsOn()
+    {
+        // M-811：开着播放时自动选版本（M-776）时，备注不能再叫人手动选成品
+        var e = Build.Entry();
+        e.State = EntryState.AwaitingLink;
+        JobStateMachine.ApplyLink(e, LinkDecision.GroupedSourceDefault, Now, autoSelect: true);
+        Assert.Equal((EntryState.Done, "default_is_source", "jellyfin"), (e.State, e.ErrorCode, e.LinkMode));
+        Assert.Equal(JobStateMachine.SourceDefaultAutoSelectHint, e.ErrorMessage);
+        Assert.DoesNotContain("手动选成品", e.ErrorMessage);
+
+        var off = Build.Entry();
+        off.State = EntryState.AwaitingLink;
+        JobStateMachine.ApplyLink(off, LinkDecision.GroupedSourceDefault, Now);
+        Assert.Equal(JobStateMachine.SourceDefaultHint, off.ErrorMessage);
+    }
+
+    [Fact]
     public void SourceDefaultIsReportedThenClearedOnceFixed()
     {
         var e = Build.Entry();

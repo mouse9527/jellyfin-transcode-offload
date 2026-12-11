@@ -126,7 +126,11 @@
                 if (e.Throttle === 'paused') { detail += ' · 温控暂停'; }
                 if (e.PausedSeconds) { detail += '（累计暂停 ' + Math.round(e.PausedSeconds / 60) + ' 分）'; }
                 if (e.AssignedTo) { detail += ' · ' + e.AssignedTo; }
-                if (e.LastAbortCode) { detail += ' · 上次中止：' + reason(e.LastAbortCode) + (e.LastAbortMessage ? ' ' + e.LastAbortMessage : ''); }
+                // 中止后重新排队的单子不续转，重派时从 0% 开始（M-811）；排队中不显示上次的进度（插件已清掉）
+                if (e.LastAbortCode) {
+                    detail += ' · 上次中止：' + reason(e.LastAbortCode) + (e.LastAbortMessage ? ' ' + e.LastAbortMessage : '')
+                        + (e.RemoteState === 'queued' ? '，将从头重转' : '');
+                }
             }
             if (e.State === 'RetryWait' && e.WaitReason === 'service_draining') { detail += ' · 转码服务暂停接单（drain），不算失败'; }
             if (e.State === 'RetryWait' && e.NextActionUtc) { detail += ' · ' + when(e.NextActionUtc) + ' 重试'; }

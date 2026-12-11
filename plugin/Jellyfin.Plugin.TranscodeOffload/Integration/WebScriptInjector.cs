@@ -17,6 +17,9 @@ public static class DirectPlaySwitches
     public static bool ServerReorder(PluginConfiguration? c) => c is not null && c.PreferDirectPlayVersion && c.PreferDirectPlayServerReorder;
 
     public static bool WebScript(PluginConfiguration? c) => c is not null && c.PreferDirectPlayVersion && c.PreferDirectPlayWebScript;
+
+    /// <summary>播放时自动选版本至少有一路开着（总开关 + 任一子开关）：<c>default_is_source</c> 不再算待人工（M-811）。</summary>
+    public static bool AnyActive(PluginConfiguration? c) => ServerReorder(c) || WebScript(c);
 }
 
 /// <summary>File Transformation 回调收到的对象（它把 <c>{"contents": "..."}</c> 用 Newtonsoft 转成回调参数的类型）。</summary>
