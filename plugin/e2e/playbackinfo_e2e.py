@@ -121,7 +121,13 @@ def main():
     api.call("POST", "/Library/VirtualFolders?name=Movies&collectionType=movies&refreshLibrary=true&paths=%2Fmedia%2FMovies",
              {"LibraryOptions": {}})
 
+    last_refresh = [time.time()]
+
     def grouped_movie():
+        # 建库时如果向导自带的扫库还在跑，新库可能没被扫到：等待期间每 20 秒再触发一次全库扫描
+        if time.time() - last_refresh[0] > 20:
+            last_refresh[0] = time.time()
+            api.call("POST", "/Library/Refresh")
         items = api.call("GET", f"/Items?userId={uid}&Recursive=true&IncludeItemTypes=Movie&Fields=MediaSources,Path")["Items"]
         for it in items:
             srcs = it.get("MediaSources") or []

@@ -38,7 +38,7 @@ jobs:
         run: dotnet test Jellyfin.Plugin.TranscodeOffload.Tests -c Release --logger "console;verbosity=normal"
 
       - name: web script tests (M-776)
-        run: node --test plugin/web-tests/
+        run: node --test plugin/web-tests/directplay.test.js
 
       - name: build plugin
         working-directory: plugin
