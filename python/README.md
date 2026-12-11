@@ -103,11 +103,13 @@ HDR10、AAC 声道、时长误差 ≤ max(2s, 0.5%)），通过才改名为 `<�
   1. 确认空闲：调度服务 drain 已打开、`running=0`（以 `GET /v1/admin/drain` 的 `drained=true` 为准），手机上没有 ffmpeg 进程；
   2. `touch ~/tow/STOP`：必须在结束 worker 之前做，否则看护循环 10 秒后又会把 worker 拉起来；
   3. 亮屏解冻：HyperOS 在息屏约 5 秒后会冻结整个 Termux（cgroup `frozen 1`），看护循环被冻住时看不到 STOP，也不会退出；
-  4. `kill -KILL <pid>`（`<pid>` 取自 `~/tow/worker.pid`）。worker 已经空闲，强杀不会丢任务；看护循环看到 STOP 后自己退出。
+  4. `<pid>` 取自 `~/tow/worker.pid`，先核对 `/proc/<pid>/cmdline` 确实是 `tow_worker.py`（读不到或对不上就停下，不 kill），再 `kill -KILL <pid>`。
+     worker 已经空闲，强杀不会丢任务；之后确认进程已经没了、看护循环看到 STOP 后自己退出（日志 `supervisor … 退出（STOP）`）。
 
-  修复上线后，第 4 步改用普通的 `kill <pid>`（SIGTERM），约 1 秒内就会退出；第 1–3 步不变。
+  修复上线后，第 4 步核对 PID 后改用普通的 `kill <pid>`（SIGTERM），约 1 秒内就会退出；几秒内没退出再 SIGKILL。第 1–3 步不变。
 - **HyperOS 安全中心里关闭「自启动」，会把 com.termux 强行停掉**（M-747 实测：`am_kill … stop com.termux due to from process:com.miui.securitycenter`），
-  worker 和看护循环会一起被杀掉。所以关之前先打开 drain、等到空闲；关完之后马上手动把 worker 起起来。
+  worker 和看护循环会一起被杀掉，在途转码会被打断。所以关之前先打开 drain、等到 `drained=true`；关完之后马上手动把 worker 起起来
+  （`~/tow/STOP` 存在时先删掉，再运行看护脚本），确认 `worker.pid` 是新进程、调度服务里这台手机回到 healthy，再取消 drain。
 
 **未验证（没有实机测过，部署前要在手机上试）**：
 - ~~MediaCodec 硬编下 SIGSTOP / SIGCONT 后能否续跑~~：M-736 已实测不行（十来个周期后卡死），温控已改成不暂停；

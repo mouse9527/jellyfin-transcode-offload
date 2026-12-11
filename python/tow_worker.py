@@ -1675,13 +1675,8 @@ def main(argv=None):
     tow_api.log("tow-worker %s 监听 %s:%d，存储 %s，ffmpeg %s%s" % (
         cfg["instance"], cfg["listen"], srv.server_address[1], worker.storage_support(), version,
         "，缺编码器 %s" % missing if missing else (("，" + problem) if problem else "")))
-    stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
-    # 不能无超时地 stop.wait()：信号被内核交给子线程时，Python 的处理函数要等主线程执行字节码才跑，
-    # 主线程一直阻塞在锁上就永远收不到（M-770）。每秒醒一次，处理函数最多晚约 1 秒。
-    while not stop.wait(1.0):
-        pass
+    # 不用 threading.Event 等退出：原因见 tow_api.wait_for_exit_signal（M-770）
+    tow_api.wait_for_exit_signal()
     tow_api.log("收到退出信号")
     with worker.lock:
         worker.stopping = True

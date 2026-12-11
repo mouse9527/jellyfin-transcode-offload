@@ -2,6 +2,7 @@
 
 M-770：主线程原来停在没有超时的 stop.wait() 上。信号被内核交给子线程（tow-runner、tow-http、tow-dispatch）时，
 C 层只记下「有信号」，Python 的信号处理函数要等主线程再执行字节码才跑；主线程一直阻塞在锁上，就永远不退出。
+现在两个服务都用 tow_api.wait_for_exit_signal()：处理函数只记标志，主线程每秒检查一次。
 
 每个服务测两种投递方式：
 - process：从外面 os.kill(pid, SIGTERM)，内核自己挑线程（Linux 上通常是主线程）；
@@ -20,6 +21,7 @@ import threading
 import time
 import unittest
 
+import tow_api
 import tow_scheduler
 import worker_fixture
 
@@ -71,7 +73,7 @@ class SigtermExit(unittest.TestCase):
         try:
             if not ready.wait(READY_TIMEOUT_S):
                 self.fail("%s 没有起来（%s）：%s" % (module, mode, "".join(lines)[-2000:]))
-            time.sleep(0.3)  # 让主线程进入 stop.wait
+            time.sleep(0.3)  # 让主线程进入等退出信号的循环
             os.kill(proc.pid, signal.SIGTERM)
             try:
                 rc = proc.wait(timeout=EXIT_TIMEOUT_S)
@@ -106,6 +108,24 @@ class SigtermExit(unittest.TestCase):
         for mode in ("process", "thread"):
             with self.subTest(mode=mode):
                 self._run("tow_scheduler", cfg, {"TOW_CALLER_TOKEN": "c", "TOW_ADMIN_TOKEN": "a"}, mode)
+
+
+class WaitForExitSignal(unittest.TestCase):
+    """处理函数只记标志、不取锁（不能调 Event.set()，见 tow_api.wait_for_exit_signal），主线程定时检查。"""
+
+    def test_handler_only_sets_flag_and_main_loop_returns_signal(self):
+        handlers = {}
+        sleeps = []
+
+        def fake_sleep(s):
+            sleeps.append(s)
+            if len(sleeps) == 2:  # 第二次睡觉时「信号到了」：处理函数在主线程的两条字节码之间执行
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+        got = tow_api.wait_for_exit_signal(poll_s=1.0, install=handlers.__setitem__, sleep=fake_sleep)
+        self.assertEqual(got, signal.SIGTERM)
+        self.assertEqual(set(handlers), {signal.SIGTERM, signal.SIGINT})
+        self.assertEqual(sleeps, [1.0, 1.0])
 
 
 if __name__ == "__main__":

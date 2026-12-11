@@ -32,7 +32,6 @@ import os
 import posixpath
 import re
 import shutil
-import signal
 import sqlite3
 import sys
 import threading
@@ -1396,13 +1395,8 @@ def main(argv=None):
     cfg = load_config(args.config)
     sched, srv = start(cfg)
     tow_api.log("tow-scheduler 监听 %s:%d，worker：%s" % (cfg["listen"], srv.server_address[1], ", ".join(sched.workers)))
-    stop = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    signal.signal(signal.SIGINT, lambda *_: stop.set())
-    # 不能无超时地 stop.wait()：信号被内核交给子线程时，Python 的处理函数要等主线程执行字节码才跑，
-    # 主线程一直阻塞在锁上就永远收不到（M-770）。每秒醒一次，处理函数最多晚约 1 秒。
-    while not stop.wait(1.0):
-        pass
+    # 不用 threading.Event 等退出：原因见 tow_api.wait_for_exit_signal（M-770）
+    tow_api.wait_for_exit_signal()
     sched.stop_event.set()
     sched.kick.set()
     srv.shutdown()

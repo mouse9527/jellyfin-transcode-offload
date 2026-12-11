@@ -27,6 +27,7 @@ import hmac
 import json
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -57,6 +58,31 @@ def utc_now():
 
 def log(*parts):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), *parts, file=sys.stderr, flush=True)
+
+
+def wait_for_exit_signal(poll_s=1.0, signals=(signal.SIGTERM, signal.SIGINT), install=None, sleep=None):
+    """主线程用：装好 SIGTERM / SIGINT 处理函数，阻塞到收到其中一个，返回信号编号。
+
+    M-770：
+    - 不能无超时地等：信号被内核交给子线程时，Python 的处理函数要等主线程执行字节码才跑；
+      主线程一直阻塞在锁上就永远跑不到。这里每 poll_s 秒醒一次，处理函数最多晚约 poll_s 秒。
+    - 处理函数里不能调 threading.Event.set()：它要取 Event 内部的非重入锁，而主线程在
+      Event.wait(timeout) 超时返回、重新拿锁的那一刻也可能正持有这把锁，处理函数在主线程上跑就会等自己，死锁。
+      所以处理函数只往列表里追加信号编号（不取 Python 层的锁），主线程用 time.sleep 定时检查。
+    install / sleep 只给测试替换用（默认 signal.signal / time.sleep）。
+    """
+    install = install or signal.signal
+    sleep = sleep or time.sleep
+    got = []
+
+    def _on_signal(signum, _frame):
+        got.append(signum)
+
+    for sig in signals:
+        install(sig, _on_signal)
+    while not got:
+        sleep(poll_s)
+    return got[0]
 
 
 class ApiError(Exception):
