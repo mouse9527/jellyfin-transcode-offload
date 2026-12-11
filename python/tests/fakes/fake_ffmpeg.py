@@ -4,9 +4,11 @@
 -progress pipe:1 的进度打到 stdout。ctl.json 控制：seconds（总时长）、exit（退出码）、
 level_override（成品 level 整数）、duration_delta（成品时长偏差）、slow_seconds（输入路径含 slow 时）、
 stall_after_s（跑这么多秒后卡死：进度不再前进、也不退出，模拟 MediaCodec 卡住）、
-color_override（成品色彩标记，例如 {"color_transfer": "smpte2084"}，模拟编码器不按参数写；M-775 E08/E09）。
-成品色彩标记按 -color_primaries / -color_trc / -colorspace / -color_range 写；没给参数时模拟 c2.qti.hevc.encoder
-自己定的结果：原色 unknown、传递特性 smpte170m、矩阵 gbr。
+color_override（编码器写出的色彩标记，例如 {"color_transfer": "smpte2084"}，模拟编码器不按参数写；M-775 E08/E09、M-777）、
+bsf_noop（为真时 -bsf:v hevc_metadata 不起作用，模拟码流过滤器接在 hevc_mediacodec 后面没生效）。
+编码器写的色彩标记按 -color_primaries / -color_trc / -colorspace / -color_range 来；没给参数时模拟 c2.qti.hevc.encoder
+自己定的结果：原色 unknown、传递特性 smpte170m、矩阵 gbr。之后再套 color_override，最后按 -bsf:v hevc_metadata=... 改写
+（H.273 码点换成 ffprobe 的名字；只认测试用到的码点，别的码点直接报错退出）。
 每次调用把参数追加到 ctl.json 同目录的 ffmpeg_calls.jsonl。
 """
 import json
@@ -94,6 +96,23 @@ profile = arg("-profile:v")
 color = {"color_primaries": arg("-color_primaries", "unknown"), "color_transfer": arg("-color_trc", "smpte170m"),
          "color_space": arg("-colorspace", "gbr"), "color_range": arg("-color_range", "tv")}
 color.update(ctl.get("color_override") or {})
+H273 = {
+    "colour_primaries": ("color_primaries", {"1": "bt709", "9": "bt2020"}),
+    "transfer_characteristics": ("color_transfer", {"1": "bt709", "16": "smpte2084"}),
+    "matrix_coefficients": ("color_space", {"1": "bt709", "9": "bt2020nc"}),
+    "video_full_range_flag": ("color_range", {"0": "tv", "1": "pc"}),
+}
+bsf = [args[i + 1] for i, a in enumerate(args) if a == "-bsf:v"][-1:]   # 和 ffmpeg 一样，同名参数以最后一次为准
+bsf = bsf[0] if bsf else None
+if bsf and not ctl.get("bsf_noop"):
+    name, _, opts = bsf.partition("=")
+    if name != "hevc_metadata":
+        print("Error: fake ffmpeg only knows hevc_metadata, got %s" % name, file=sys.stderr)
+        sys.exit(1)
+    for kv in filter(None, opts.split(":")):
+        key, _, value = kv.partition("=")
+        field, names = H273[key]
+        color[field] = names[value]
 out_probe = {
     "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": str(duration + float(ctl.get("duration_delta", 0)))},
     "streams": [

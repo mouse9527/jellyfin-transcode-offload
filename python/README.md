@@ -30,6 +30,11 @@
 色彩标记显式写（M-775）：HDR10 `-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc`，
 SDR `-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv`——不写的话 `c2.qti.hevc.encoder` 自己定
 （平常是原色 unknown / smpte170m / 矩阵 GBR，偶尔写成 smpte2084，E08、E09 因此被判成 HDR10）。HDR10 这组参数还没在手机上用 HDR10 原片实测；
+`-color_*` 只保证 mp4 的 `colr`，码流 VUI 还是编码器说了算：main10 SDR 下 `c2.qti.hevc.encoder` 会随机忽略 `-color_trc`
+把传递特性写成 smpte2084（M-747 实测 12 次错 5 次）。所以 HEVC 成品同一趟再加码流过滤器改写 VUI（M-777）：
+SDR `-bsf:v hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0`，
+HDR10 `-bsf:v hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9`；成品校验照旧兜底。
+这个过滤器接在 `hevc_mediacodec` 后面是否生效、HDR10 的 MDCV / CLL 是否保留，**还没在手机上实测**；
 分辨率超上限才缩放；音轨按语言优先级 → 默认轨 → 第一条。编码器名、level 写法在配置 `encoders` 里。
 SDR 用的 `c2.qti.hevc.encoder` **没有实测过**（M-707 只测了 HDR10）。
 

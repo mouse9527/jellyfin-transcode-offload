@@ -173,6 +173,14 @@ COLOR_WANT = {
     "sdr": {"primaries": "bt709", "transfer": "bt709", "matrix": "bt709"},
     "hdr10": {"primaries": "bt2020", "transfer": "smpte2084", "matrix": "bt2020nc"},
 }
+# HEVC 成品的 VUI 色彩字段用码流过滤器同一趟改写成目标值（M-777）：c2.qti.hevc.encoder 在 main10 SDR 下会随机忽略
+# -color_trc，把 VUI 的传递特性写成 smpte2084（M-747 实测 12 次错 5 次），原色、矩阵、范围一直是对的。
+# -color_* 参数照写（写 mp4 的 colr），这里只管码流里的 VUI。数值是 H.273 码点：1 = bt709，9 = bt2020 / bt2020nc，
+# 16 = smpte2084（PQ）。HDR10 不写范围，和 COLOR_ARGS 一样。只改 VPS/SPS，不碰 SEI（MDCV、CLL）。
+HEVC_METADATA_BSF = {
+    "sdr": "hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
+    "hdr10": "hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9",
+}
 # 成品校验不过的错误码：verify_failed 是规格问题（编码、profile、level、分辨率、音频、时长）；
 # 色彩标记问题细分成 verify_color_gbr（矩阵 GBR）、verify_color_unknown（原色 unknown / 缺失）、
 # verify_color_mismatch（三项里有和目标不一致的，比如 SDR 目标被标成 smpte2084）。都可以重试。
@@ -725,6 +733,10 @@ def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs,
     # 色彩标记显式写死（M-775）：不写的话 c2.qti.hevc.encoder 自己定，平常是 smpte170m / 原色 unknown / 矩阵 GBR，
     # 偶尔会写成 smpte2084（E08、E09 因此被判成 HDR10）。放在 extra_args 后面，同名参数以这里为准。
     args += list(COLOR_ARGS[vt["dynamic_range"]])
+    # 编码器写进 VUI 的色彩字段不可信（M-777）：HEVC 成品再用 hevc_metadata 改写一遍，verify_output 仍兜底。
+    # 同样放在 extra_args 后面：extra_args 里另写的 -bsf:v 会被这里覆盖。
+    if vt["codec"] == "hevc":
+        args += ["-bsf:v", HEVC_METADATA_BSF[vt["dynamic_range"]]]
     if a is not None:
         channels = min(int(at["channels"]), int(a.get("channels") or at["channels"]))
         args += ["-c:a", "aac", "-b:a", "%dk" % at["bitrate_kbps"], "-ac", str(channels)]
