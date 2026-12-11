@@ -34,6 +34,8 @@ SDR `-color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv`�
 把传递特性写成 smpte2084（M-747 实测 12 次错 5 次）。所以 HEVC 成品同一趟再加码流过滤器改写 VUI（M-777）：
 SDR `-bsf:v hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0`，
 HDR10 `-bsf:v hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9`；成品校验照旧兜底。
+配置 `encoders.hevc.extra_args` 里已有的 `-bsf:v`（比如 `hevc_metadata=level=153`）不会被盖掉：worker 把它们和色彩改写合成一条链，
+已有的在前原样保留，色彩改写接在最后（ffmpeg 同一输出流只认最后一个 `-bsf:v`）。
 这个过滤器接在 `hevc_mediacodec` 后面是否生效、HDR10 的 MDCV / CLL 是否保留，**还没在手机上实测**；
 分辨率超上限才缩放；音轨按语言优先级 → 默认轨 → 第一条。编码器名、level 写法在配置 `encoders` 里。
 SDR 用的 `c2.qti.hevc.encoder` **没有实测过**（M-707 只测了 HDR10）。

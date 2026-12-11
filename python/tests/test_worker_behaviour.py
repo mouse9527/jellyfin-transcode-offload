@@ -414,6 +414,28 @@ class _SignalLog:
         tow_worker._signal_group = self.orig
 
 
+class ExtraBsfKept(Harness):
+    """审查 R1：encoders.hevc.extra_args 已配视频码流过滤器时，色彩改写接在它后面，两者同一趟都生效。"""
+    cfg_over = {"encoders": {"hevc": {"extra_args": ["-bsf:v", "hevc_metadata=level=150"]}}}
+
+    def test_extra_level_bsf_and_color_bsf_both_apply(self):
+        # 编码器按 -level:v 写 5.1（153）、并忽略 -color_trc 写成 smpte2084；
+        # 已配的 level=150 和 M-777 的色彩改写都生效：成品 level 5、传递特性 bt709，一次成功
+        self.env.set_ctl(color_override={"color_transfer": "smpte2084"})
+        target = copy.deepcopy(worker_fixture.hdr_request("x", "/x", "x")["target"])
+        target["video"].update(dynamic_range="sdr", profile="main10", level="5.1", max_width=1920, max_height=1080,
+                               bitrate_kbps=10000)
+        _, _, req = self.submit(probe=worker_fixture.source_probe(width=1920, height=800, transfer="bt709"),
+                                target=target)
+        done = self.wait(req["id"])
+        self.assertEqual(done["state"], "succeeded", done.get("error"))
+        self.assertEqual(len(self.env.ffmpeg_calls()), 1)
+        self.assertEqual(done["result"]["probe"]["video"]["level"], "5")
+        args = self.env.ffmpeg_calls()[-1]
+        self.assertEqual(args.count("-bsf:v"), 1)
+        self.assertEqual(args[args.index("-bsf:v") + 1], "hevc_metadata=level=150," + tow_worker.HEVC_METADATA_BSF["sdr"])
+
+
 class HotStops(Harness):
     """过热不再 SIGSTOP 暂停 ffmpeg（M-736：MediaCodec 被暂停 / 继续十来次后卡死），持续 hot_confirm_s 就停止、交回重排。"""
     cfg_over = {"throttle": {"hot_confirm_s": 0.5}, "cpu": {"threads": 4}}

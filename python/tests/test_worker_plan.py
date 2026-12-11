@@ -118,12 +118,27 @@ class FfmpegArgs(unittest.TestCase):
             self.assertLess(args.index("-bsf:v"), args.index("/m/o.part"))
             self.assertEqual(flag(args, "-color_trc"), "bt709")
 
-    def test_hevc_metadata_bsf_overrides_extra_args(self):
-        # extra_args 里另写的 -bsf:v 在前面，ffmpeg 以最后一次为准
-        cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {"extra_args": ["-bsf:v", "hevc_metadata=level=153"]}}})
+    def test_hevc_metadata_bsf_keeps_extra_args_bsf(self):
+        # 审查 R1：ffmpeg 同一输出流的 -bsf:v 只认最后一个。extra_args 里已配的视频码流过滤器（level=153 即 5.1）
+        # 不能被盖掉：合成一条链，已有的在前原样保留，色彩改写接在最后；extra_args 里别的参数不受影响
+        cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {
+            "extra_args": ["-bsf:v", "hevc_metadata=level=153", "-g", "60"]}}})
+        for target, mode in ((TARGET, "hdr10"), (SDR_TARGET, "sdr")):
+            args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(), target, "/m/o.part", [])
+            self.assertEqual(args.count("-bsf:v"), 1, mode)
+            self.assertEqual(flag(args, "-bsf:v"), "hevc_metadata=level=153," + tow_worker.HEVC_METADATA_BSF[mode])
+            self.assertLess(args.index("-bsf:v"), args.index("/m/o.part"))
+            self.assertEqual(flag(args, "-g"), "60")
+
+    def test_hevc_metadata_bsf_chains_multiple_extra_bsf(self):
+        # 已有的是链、或者分几次写（含 -bsf:v:0），按出现顺序拼；色彩改写始终在最后
+        cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {"extra_args": [
+            "-bsf:v", "hevc_metadata=level=153,hevc_metadata=tick_rate=24", "-bsf:v:0", "hevc_metadata=crop_left=0"]}}})
         args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", [])
-        bsf = [args[i + 1] for i, a in enumerate(args) if a == "-bsf:v"]
-        self.assertEqual(bsf, ["hevc_metadata=level=153", tow_worker.HEVC_METADATA_BSF["hdr10"]])
+        self.assertNotIn("-bsf:v:0", args)
+        self.assertEqual(args.count("-bsf:v"), 1)
+        self.assertEqual(flag(args, "-bsf:v"), "hevc_metadata=level=153,hevc_metadata=tick_rate=24,"
+                                               "hevc_metadata=crop_left=0," + tow_worker.HEVC_METADATA_BSF["hdr10"])
 
     def test_no_hevc_metadata_bsf_for_other_codecs(self):
         cfg = tow_worker.merge(CFG, {"encoders": {"h264": {"encoder": "h264_mediacodec", "codec_name": "c2.qti.avc.encoder",
@@ -134,6 +149,17 @@ class FfmpegArgs(unittest.TestCase):
                                             "/m/o.part", [])
         self.assertEqual(flag(args, "-c:v"), "h264_mediacodec")
         self.assertNotIn("-bsf:v", args)
+
+    def test_non_hevc_extra_bsf_untouched(self):
+        # 非 HEVC 不加色彩改写，extra_args 里的 -bsf:v 原样留着
+        cfg = tow_worker.merge(CFG, {"encoders": {"h264": {"encoder": "h264_mediacodec", "codec_name": "c2.qti.avc.encoder",
+                                                           "extra_args": ["-bsf:v", "h264_metadata=level=41"]}}})
+        t = copy.deepcopy(SDR_TARGET)
+        t["video"].update(codec="h264", profile="high")
+        args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(transfer="bt709"), t,
+                                            "/m/o.part", [])
+        self.assertEqual(args.count("-bsf:v"), 1)
+        self.assertEqual(flag(args, "-bsf:v"), "h264_metadata=level=41")
 
     def test_scales_only_when_over_limit(self):
         probe = worker_fixture.source_probe(width=4096, height=2160)

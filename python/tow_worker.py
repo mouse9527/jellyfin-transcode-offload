@@ -705,6 +705,25 @@ def scaled_size(width, height, max_w, max_h):
     return int(width * r) // 2 * 2, int(height * r) // 2 * 2
 
 
+VIDEO_BSF_FLAGS = ("-bsf:v", "-bsf:v:0")
+
+
+def split_video_bsf(extra_args):
+    """从 extra_args 里拿出视频码流过滤器（-bsf:v / -bsf:v:0 和它的值），返回（剩下的参数，过滤器链各段）。
+    值本身可以是逗号分隔的链，按出现顺序拼起来；空值跳过。"""
+    rest, chain = [], []
+    i = 0
+    while i < len(extra_args):
+        a = extra_args[i]
+        if a in VIDEO_BSF_FLAGS and i + 1 < len(extra_args):
+            chain += [f for f in str(extra_args[i + 1]).split(",") if f.strip()]
+            i += 2
+            continue
+        rest.append(a)
+        i += 1
+    return rest, chain
+
+
 def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs, input_args=()):
     streams = probe.get("streams") or []
     v = main_video(streams)
@@ -729,14 +748,19 @@ def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs,
              "-bitrate_mode", vt["rate_control"], "-b:v", "%dk" % vt["bitrate_kbps"]]
     if enc.get("tag"):
         args += ["-tag:v", enc["tag"]]
-    args += list(enc.get("extra_args") or [])
+    extra = list(enc.get("extra_args") or [])
+    bsf_chain = []
+    if vt["codec"] == "hevc":
+        extra, bsf_chain = split_video_bsf(extra)
+    args += extra
     # 色彩标记显式写死（M-775）：不写的话 c2.qti.hevc.encoder 自己定，平常是 smpte170m / 原色 unknown / 矩阵 GBR，
     # 偶尔会写成 smpte2084（E08、E09 因此被判成 HDR10）。放在 extra_args 后面，同名参数以这里为准。
     args += list(COLOR_ARGS[vt["dynamic_range"]])
     # 编码器写进 VUI 的色彩字段不可信（M-777）：HEVC 成品再用 hevc_metadata 改写一遍，verify_output 仍兜底。
-    # 同样放在 extra_args 后面：extra_args 里另写的 -bsf:v 会被这里覆盖。
+    # ffmpeg 同一输出流的 -bsf:v 只认最后一个，所以 extra_args 里已配的视频码流过滤器（比如 hevc_metadata=level=153）
+    # 不能另写一个 -bsf:v 盖掉，而是合成一条过滤器链：已有的在前、原样保留，色彩改写接在最后，色彩字段以它为准。
     if vt["codec"] == "hevc":
-        args += ["-bsf:v", HEVC_METADATA_BSF[vt["dynamic_range"]]]
+        args += ["-bsf:v", ",".join(bsf_chain + [HEVC_METADATA_BSF[vt["dynamic_range"]]])]
     if a is not None:
         channels = min(int(at["channels"]), int(a.get("channels") or at["channels"]))
         args += ["-c:a", "aac", "-b:a", "%dk" % at["bitrate_kbps"], "-ac", str(channels)]
