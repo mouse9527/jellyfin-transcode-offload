@@ -91,7 +91,12 @@ def main():
     a = ap.parse_args()
     api = Api(a.url)
 
-    info = wait("Jellyfin 启动", lambda: api.call("GET", "/System/Info/Public"))
+    # 12.4 启动期间先由 SetupServer 占着端口（回的不是 PublicSystemInfo），等到真正的服务器回出版本号
+    def public_info():
+        r = api.call("GET", "/System/Info/Public")
+        return r if isinstance(r, dict) and r.get("Version") else None
+
+    info = wait("Jellyfin 启动", public_info)
     print("Jellyfin", info.get("Version"), "StartupWizardCompleted", info.get("StartupWizardCompleted"))
     check(str(info.get("Version", "")).startswith("12.4"), f"Jellyfin 版本是 12.4（实际 {info.get('Version')}）")
 
