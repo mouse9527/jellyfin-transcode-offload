@@ -130,15 +130,37 @@ class FfmpegArgs(unittest.TestCase):
             self.assertLess(args.index("-bsf:v"), args.index("/m/o.part"))
             self.assertEqual(flag(args, "-g"), "60")
 
-    def test_hevc_metadata_bsf_chains_multiple_extra_bsf(self):
-        # 已有的是链、或者分几次写（含 -bsf:v:0），按出现顺序拼；色彩改写始终在最后
+    def test_hevc_metadata_bsf_keeps_only_last_matching_extra_bsf(self):
+        # 审查 R2：多个 -bsf 命中视频流时 ffmpeg 只用最后一个。原来被盖掉的 filter_units（会剥 SEI、丢 MDCV / CLL）
+        # 不能被重新启用：只在最后那条链上接色彩改写
         cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {"extra_args": [
-            "-bsf:v", "hevc_metadata=level=153,hevc_metadata=tick_rate=24", "-bsf:v:0", "hevc_metadata=crop_left=0"]}}})
+            "-bsf:v", "filter_units=remove_types=39|40", "-bsf:v:0", "hevc_metadata=level=153"]}}})
         args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", [])
+        self.assertEqual(args.count("-bsf:v"), 1)
         self.assertNotIn("-bsf:v:0", args)
+        self.assertFalse([a for a in args if "filter_units" in a])
+        self.assertEqual(flag(args, "-bsf:v"), "hevc_metadata=level=153," + tow_worker.HEVC_METADATA_BSF["hdr10"])
+
+    def test_hevc_metadata_bsf_keeps_last_chain_whole(self):
+        # 最后一条本身是链：整条原样保留，色彩改写接在后面；-bsf:0（0 号流就是视频）也算命中视频
+        cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {"extra_args": [
+            "-bsf:v", "hevc_metadata=level=150", "-bsf:0", "hevc_metadata=level=153,hevc_metadata=tick_rate=24"]}}})
+        args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", [])
+        self.assertNotIn("-bsf:0", args)
         self.assertEqual(args.count("-bsf:v"), 1)
         self.assertEqual(flag(args, "-bsf:v"), "hevc_metadata=level=153,hevc_metadata=tick_rate=24,"
-                                               "hevc_metadata=crop_left=0," + tow_worker.HEVC_METADATA_BSF["hdr10"])
+                                               + tow_worker.HEVC_METADATA_BSF["hdr10"])
+
+    def test_hevc_metadata_bsf_bare_bsf_last_wins_and_stays_for_audio(self):
+        # 不带流说明的 -bsf 在最后：它就是视频原本用的链（之前的 -bsf:v 已被它盖掉）；参数本身留着，音频照旧
+        cfg = tow_worker.merge(CFG, {"encoders": {"hevc": {"extra_args": [
+            "-bsf:v", "hevc_metadata=level=153", "-bsf", "null"]}}})
+        args = tow_worker.build_ffmpeg_args(cfg, "/m/a.mkv", worker_fixture.source_probe(), TARGET, "/m/o.part", [])
+        self.assertEqual(flag(args, "-bsf"), "null")
+        self.assertLess(args.index("-bsf"), args.index("-bsf:v"))
+        self.assertEqual(args.count("-bsf:v"), 1)
+        self.assertEqual(flag(args, "-bsf:v"), "null," + tow_worker.HEVC_METADATA_BSF["hdr10"])
+        self.assertFalse([a for a in args if "level=153" in a])
 
     def test_no_hevc_metadata_bsf_for_other_codecs(self):
         cfg = tow_worker.merge(CFG, {"encoders": {"h264": {"encoder": "h264_mediacodec", "codec_name": "c2.qti.avc.encoder",

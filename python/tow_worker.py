@@ -705,20 +705,27 @@ def scaled_size(width, height, max_w, max_h):
     return int(width * r) // 2 * 2, int(height * r) // 2 * 2
 
 
-VIDEO_BSF_FLAGS = ("-bsf:v", "-bsf:v:0")
+# 成品 mp4 里 0 号流是视频（-map 先映射视频）。这些写法只命中视频流，拿出来由 worker 合成一条；
+# 不带流说明的 -bsf 同时命中音频，留在原处（视频这边被后面的 -bsf:v 盖掉，音频照旧）。
+VIDEO_ONLY_BSF_FLAGS = ("-bsf:v", "-bsf:V", "-bsf:v:0", "-bsf:V:0", "-bsf:0")
+VIDEO_BSF_FLAGS = VIDEO_ONLY_BSF_FLAGS + ("-bsf",)
 
 
 def split_video_bsf(extra_args):
-    """从 extra_args 里拿出视频码流过滤器（-bsf:v / -bsf:v:0 和它的值），返回（剩下的参数，过滤器链各段）。
-    值本身可以是逗号分隔的链，按出现顺序拼起来；空值跳过。"""
-    rest, chain = [], []
+    """从 extra_args 里找原命令对视频流生效的码流过滤器，返回（剩下的参数，过滤器链或 None）。
+    ffmpeg 同一条流命中多个 -bsf 选项时只用最后一个（fftools/ffmpeg_opt.c opt_match_per_stream：
+    "only the last option ... will be used"），所以取最后一个命中视频流的值、整条原样保留；
+    前面被它盖掉的不会被重新启用（审查 R2）。只命中视频的写法从参数里拿掉，-bsf 留着给音频。"""
+    rest, chain = [], None
     i = 0
     while i < len(extra_args):
         a = extra_args[i]
         if a in VIDEO_BSF_FLAGS and i + 1 < len(extra_args):
-            chain += [f for f in str(extra_args[i + 1]).split(",") if f.strip()]
-            i += 2
-            continue
+            value = str(extra_args[i + 1]).strip()
+            chain = value or None
+            if a in VIDEO_ONLY_BSF_FLAGS:
+                i += 2
+                continue
         rest.append(a)
         i += 1
     return rest, chain
@@ -749,7 +756,7 @@ def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs,
     if enc.get("tag"):
         args += ["-tag:v", enc["tag"]]
     extra = list(enc.get("extra_args") or [])
-    bsf_chain = []
+    bsf_chain = None
     if vt["codec"] == "hevc":
         extra, bsf_chain = split_video_bsf(extra)
     args += extra
@@ -757,10 +764,11 @@ def build_ffmpeg_args(cfg, source_path, probe, target, part_path, embedded_subs,
     # 偶尔会写成 smpte2084（E08、E09 因此被判成 HDR10）。放在 extra_args 后面，同名参数以这里为准。
     args += list(COLOR_ARGS[vt["dynamic_range"]])
     # 编码器写进 VUI 的色彩字段不可信（M-777）：HEVC 成品再用 hevc_metadata 改写一遍，verify_output 仍兜底。
-    # ffmpeg 同一输出流的 -bsf:v 只认最后一个，所以 extra_args 里已配的视频码流过滤器（比如 hevc_metadata=level=153）
-    # 不能另写一个 -bsf:v 盖掉，而是合成一条过滤器链：已有的在前、原样保留，色彩改写接在最后，色彩字段以它为准。
+    # ffmpeg 同一输出流的 -bsf 只认最后一个，所以 extra_args 里原本对视频生效的那条过滤器链（比如 hevc_metadata=level=153）
+    # 不能另写一个 -bsf:v 盖掉，而是在它后面接上色彩改写，合成一条：原链原样在前，色彩字段以链尾为准。
     if vt["codec"] == "hevc":
-        args += ["-bsf:v", ",".join(bsf_chain + [HEVC_METADATA_BSF[vt["dynamic_range"]]])]
+        color_bsf = HEVC_METADATA_BSF[vt["dynamic_range"]]
+        args += ["-bsf:v", bsf_chain + "," + color_bsf if bsf_chain else color_bsf]
     if a is not None:
         channels = min(int(at["channels"]), int(a.get("channels") or at["channels"]))
         args += ["-c:a", "aac", "-b:a", "%dk" % at["bitrate_kbps"], "-ac", str(channels)]
