@@ -64,7 +64,11 @@
         }
     }
 
-    /** 标记写失败时把设置恢复成写之前的样子：原来没有这个键就删掉，否则写回原值。恢复本身出错也不抛。 */
+    /**
+     * 标记写失败时把设置恢复成写之前的样子：原来没有这个键就删掉，否则写回原值。
+     * 写回原值也可能超额（"false" 比 "true" 长一个字符），那就删掉这个键：jellyfin-web 只认 === 'true'，
+     * 没有这个键和 "false" 一样是关，不会留下「已改成开、却没有标记」。恢复本身出错也不抛。
+     */
     function restoreSetting(storage, original) {
         try {
             if (original === null) {
@@ -73,7 +77,11 @@
                 storage.setItem(SETTING_KEY, original);
             }
         } catch (e) {
-            // 恢复不了也不影响页面
+            try {
+                storage.removeItem(SETTING_KEY);
+            } catch (e2) {
+                // 恢复不了也不影响页面
+            }
         }
     }
 

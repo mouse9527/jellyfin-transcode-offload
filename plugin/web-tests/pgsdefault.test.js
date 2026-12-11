@@ -100,6 +100,24 @@ test('设置写成功、标记写失败：原来没有这个键就删掉', () =>
   assert.equal(s.getItem('tow-pgs-default-v1'), null);
 });
 
+test('标记写失败、写回原值 "false" 也超额（比 "true" 长）：删掉这个键，不留「开着却没标记」', () => {
+  const s = memoryStorage({ subtitlerenderpgs: 'false' });
+  const nearQuota = {
+    map: s.map,
+    getItem: s.getItem,
+    removeItem: s.removeItem,
+    setItem: (k, v) => {
+      // 只允许覆盖成不更长的值；新增键（标记）超额
+      const prev = s.map.get(k);
+      if (prev === undefined || String(v).length > prev.length) throw new Error('QuotaExceededError');
+      s.setItem(k, v);
+    },
+  };
+  assert.equal(pgs.applyDefault(nearQuota), 'unavailable');
+  assert.equal(s.map.has('subtitlerenderpgs'), false);
+  assert.equal(s.getItem('tow-pgs-default-v1'), null);
+});
+
 test('标记写失败后恢复也出错：不抛出', () => {
   const s = memoryStorage({ subtitlerenderpgs: 'false' });
   const bad = {
