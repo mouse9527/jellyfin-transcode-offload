@@ -11,7 +11,10 @@ public sealed class LinkFacts
     public bool SourceFileExists { get; init; }
     public bool OutputFound { get; init; }
     public bool SameItem { get; init; }
-    /// <summary>原片条目的版本列表（GetAllVersions）里已经有成品路径。</summary>
+    /// <summary>
+    /// 原片和成品已经在同一个版本组：版本组主版本（原片自己，或原片被降为备用版本时它指向的那个条目）的
+    /// GetAllVersions 里同时有原片和成品的路径（M-831：原片当备用版本时也算）。
+    /// </summary>
     public bool OutputListedBySource { get; init; }
     /// <summary>原片已经是别的条目（不是成品）的备用版本。</summary>
     public bool SourceIsAlternateOfOther { get; init; }
@@ -45,7 +48,7 @@ public static class VersionLinkPlanner
             return f.SourceFileExists ? LinkDecision.Wait : LinkDecision.SourceMissing;
         }
 
-        if (f.SameItem || f.OutputListedBySource)
+        if (IsGrouped(f))
         {
             if (!f.PreferOutputPrimary || f.DefaultIsOutput)
             {
@@ -67,6 +70,9 @@ public static class VersionLinkPlanner
 
         return f.PreferOutputPrimary ? LinkDecision.LinkOutputPrimary : LinkDecision.LinkSourcePrimary;
     }
+
+    /// <summary>原片和成品已经是同一个条目的版本（跟踪挂版本、对账判「链接丢了」都用这一条，M-831）。</summary>
+    public static bool IsGrouped(LinkFacts f) => f.SourceFound && (f.SameItem || f.OutputListedBySource);
 
     /// <summary>
     /// 新主版本的链接列表：主版本原有的链接 + 新的备用版本 + 备用版本原来带着的链接（转给新主版本），
