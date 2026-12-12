@@ -30,59 +30,53 @@ public sealed class VersionLinker
     private readonly IProviderManager _providers;
     private readonly IFileSystem _fileSystem;
     private readonly ILogger<VersionLinker> _logger;
+    private readonly IVersionCatalog _catalog;
 
     public VersionLinker(ILibraryManager library, ILinkedChildrenService linkedChildren, IProviderManager providers, IFileSystem fileSystem, ILogger<VersionLinker> logger)
+        : this(library, linkedChildren, providers, fileSystem, logger, new LibraryVersionCatalog(library))
+    {
+    }
+
+    /// <summary>测试用：只看现状（Inspect / 判断），不做链接（依赖注入只用上面的 public 构造函数）。</summary>
+    internal VersionLinker(IVersionCatalog catalog)
+        : this(null!, null!, null!, null!, Microsoft.Extensions.Logging.Abstractions.NullLogger<VersionLinker>.Instance, catalog)
+    {
+    }
+
+    private VersionLinker(ILibraryManager library, ILinkedChildrenService linkedChildren, IProviderManager providers, IFileSystem fileSystem, ILogger<VersionLinker> logger, IVersionCatalog catalog)
     {
         _library = library;
         _linkedChildren = linkedChildren;
         _providers = providers;
         _fileSystem = fileSystem;
         _logger = logger;
+        _catalog = catalog;
     }
 
-    public LinkFacts Inspect(string sourcePath, string outputPath, bool preferOutputPrimary, out Video? source, out Video? output)
-    {
-        source = _library.FindByPath(sourcePath, false) as Video;
-        output = _library.FindByPath(outputPath, false) as Video;
-        var src = source;
-        var outp = output;
-        var listed = src is not null && src.GetAllVersions().Any(v => string.Equals(v.Path, outputPath, StringComparison.Ordinal));
+    /// <summary>台账这一单的原片和成品在 Jellyfin 里的现状（跟踪挂版本和对账共用，M-831）。</summary>
+    public LinkFacts Inspect(LedgerEntry entry, bool preferOutputPrimary)
+        => Inspect(entry, preferOutputPrimary, out _, out _);
 
-        // 默认播放 = 版本组主版本自己的文件（12.4 GetMediaSources 把条目自己排第一；库里显示、被点播放的是主版本）
-        var head = src;
-        if (src?.PrimaryVersionId is Guid headId && _library.GetItemById(headId) is Video primaryOfGroup)
-        {
-            head = primaryOfGroup;
-        }
-
-        return new LinkFacts
-        {
-            SourceFound = src is not null,
-            SourceFileExists = src is not null || System.IO.File.Exists(sourcePath),
-            OutputFound = outp is not null,
-            SameItem = src is not null && outp is not null && src.Id.Equals(outp.Id),
-            OutputListedBySource = listed,
-            SourceIsAlternateOfOther = src?.PrimaryVersionId is Guid p && (outp is null || !p.Equals(outp.Id)),
-            OutputIsAlternateOfOther = outp?.PrimaryVersionId is Guid q && (src is null || !q.Equals(src.Id)),
-            PreferOutputPrimary = preferOutputPrimary,
-            DefaultIsOutput = head is not null && string.Equals(head.Path, outputPath, StringComparison.Ordinal),
-        };
-    }
+    private LinkFacts Inspect(LedgerEntry entry, bool preferOutputPrimary, out VersionNode? source, out VersionNode? output)
+        => LinkInspector.Inspect(_catalog, entry.SourcePath, entry.SourceItemId, entry.OutputPath ?? entry.ExpectedOutputPath, preferOutputPrimary, out source, out output);
 
     /// <summary>判断并（需要时）链接。entry.Link 记链接日志，save 把台账落盘（每一步之后调用）。</summary>
     public async Task<LinkDecision> TryLinkAsync(LedgerEntry entry, bool preferOutputPrimary, Action save, CancellationToken ct)
     {
         var outputPath = entry.OutputPath ?? entry.ExpectedOutputPath;
-        var facts = Inspect(entry.SourcePath, outputPath, preferOutputPrimary, out var source, out var output);
+        var facts = Inspect(entry, preferOutputPrimary, out var source, out var output);
         var decision = VersionLinkPlanner.Decide(facts);
         if (decision != LinkDecision.LinkOutputPrimary && decision != LinkDecision.LinkSourcePrimary)
         {
             return decision;
         }
 
-        // FindByPath 给的是新建的副本；按 id 取缓存里共享的那个实例再改
-        var src = _library.GetItemById(source!.Id) as Video ?? source;
-        var outp = _library.GetItemById(output!.Id) as Video ?? output;
+        // 按 id 取缓存里共享的那个实例再改；刚才还在、现在取不到（被扫库删了）就下一轮再看
+        if (_library.GetItemById(source!.Id) is not Video src || _library.GetItemById(output!.Id) is not Video outp)
+        {
+            return LinkDecision.Wait;
+        }
+
         var outputPrimary = decision == LinkDecision.LinkOutputPrimary;
         var primary = outputPrimary ? outp : src;
         var alternate = outputPrimary ? src : outp;

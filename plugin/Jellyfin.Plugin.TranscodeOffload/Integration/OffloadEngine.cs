@@ -558,8 +558,9 @@ public sealed class OffloadEngine : IDisposable
             var autoSelect = DirectPlaySwitches.AnyActive(cfg);
             foreach (var e in Ledger.Entries().Where(x => x.State == EntryState.Done))
             {
-                var facts = _linker.Inspect(e.SourcePath, e.OutputPath ?? e.ExpectedOutputPath, cfg.PreferOutputAsDefault, out _, out _);
-                if (!facts.OutputListedBySource && !facts.SameItem)
+                // 和跟踪挂版本同一套判断：原片被降为备用版本（成品当主版本）也算已归组，不再误判「链接丢了」（M-831）
+                var facts = _linker.Inspect(e, cfg.PreferOutputAsDefault);
+                if (!VersionLinkPlanner.IsGrouped(facts))
                 {
                     e.State = EntryState.AwaitingLink;
                     e.UpdatedUtc = now;
