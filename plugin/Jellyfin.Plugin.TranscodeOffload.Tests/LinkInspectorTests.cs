@@ -37,6 +37,9 @@ public sealed class LinkInspectorTests : IDisposable
 
         public HashSet<string> Files { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>FindByPath 收到过的路径（用来确认空白路径没有拿去查库）。</summary>
+        public List<string> Queried { get; } = new();
+
         public VersionNode Add(string path, Guid? primary = null)
         {
             var n = new VersionNode { Id = Guid.NewGuid(), Path = path, PrimaryVersionId = primary };
@@ -47,7 +50,10 @@ public sealed class LinkInspectorTests : IDisposable
 
         public VersionNode? FindByPath(string path, Guid? preferId)
         {
-            var hits = Items.Where(i => i.Path == path).ToList();
+            Queried.Add(path);
+
+            // 照 12.4：Path 为空白时整条路径条件被省略，等于查全库、取最新的任意条目
+            var hits = string.IsNullOrWhiteSpace(path) ? Items.ToList() : Items.Where(i => i.Path == path).ToList();
             return hits.FirstOrDefault(i => preferId is Guid p && i.Id == p) ?? hits.LastOrDefault();
         }
 
@@ -260,6 +266,75 @@ public sealed class LinkInspectorTests : IDisposable
         Assert.True(q.IncludeOwnedItems);
         Assert.True(q.IncludeAlternateVersions);
         Assert.False(q.GroupByPresentationUniqueKey);
+    }
+
+    // ------------------------------------------------------------------ 审查 R1：台账缺成品路径时不查全库、不挂链接
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void BlankOutputPathNeverQueriesOrLinks(string blank)
+    {
+        // 原片和一部无关的独立影片都在库里；成品路径为空白。之前会查出全库最新的条目（无关影片）并把它挂成原片的版本
+        var c = new FakeCatalog();
+        var source = c.Add(Source);
+        c.Add("/media/videostation/Movies/无关 (2020)/无关 (2020).mkv");
+        var e = Entry(EntryState.AwaitingLink, source.Id);
+        e.OutputPath = null;
+        e.ExpectedOutputPath = blank;
+
+        var f = Inspect(c, e);
+
+        Assert.DoesNotContain(c.Queried, p => string.IsNullOrWhiteSpace(p));
+        Assert.False(f.OutputFound);
+        Assert.False(VersionLinkPlanner.IsGrouped(f));
+        Assert.Equal(LinkDecision.Wait, VersionLinkPlanner.Decide(f));
+    }
+
+    [Fact]
+    public void BlankSourcePathNeverQueries()
+    {
+        var c = new FakeCatalog();
+        var output = c.Add(Output);
+        c.Add(Source, primary: output.Id);
+
+        var f = LinkInspector.Inspect(c, " ", null, Output, true, out var found, out _);
+
+        Assert.Null(found);
+        Assert.DoesNotContain(c.Queried, p => string.IsNullOrWhiteSpace(p));
+        Assert.False(VersionLinkPlanner.IsGrouped(f));
+        Assert.Equal(LinkDecision.SourceMissing, VersionLinkPlanner.Decide(f));
+    }
+
+    [Fact]
+    public async Task TrackingBlankOutputPathStaysWaitingWithoutLinkOrScan()
+    {
+        // 跟踪：不挂链接（_library 是 null，真去挂会出异常被吞掉，但单子不会变 Done），也不为它触发扫库（会抛 NullReferenceException）
+        var c = new FakeCatalog();
+        var source = c.Add(Source);
+        c.Add("/media/videostation/Movies/无关 (2020)/无关 (2020).mkv");
+        var e = Entry(EntryState.AwaitingLink, source.Id);
+        e.OutputPath = null;
+        e.ExpectedOutputPath = string.Empty;
+        var ledger = Ledger(e);
+        using var engine = Engine(c, ledger);
+
+        await engine.TrackOnceAsync(CancellationToken.None);
+
+        var saved = new JobLedger(ledger.FilePath).Entries().Single();
+        Assert.Equal(EntryState.AwaitingLink, saved.State);
+        Assert.Null(saved.Link);
+        Assert.DoesNotContain(c.Queried, p => string.IsNullOrWhiteSpace(p));
+    }
+
+    [Fact]
+    public void ProductionCatalogRejectsBlankPaths()
+    {
+        // 生产实现：空白路径不碰 ILibraryManager（这里传 null，碰了就抛异常），查询构造直接拒绝
+        var catalog = new LibraryVersionCatalog(null!);
+        Assert.Null(catalog.FindByPath(string.Empty, null));
+        Assert.Null(catalog.FindByPath("  ", Guid.NewGuid()));
+        Assert.Throws<ArgumentException>(() => LibraryVersionCatalog.PathQuery(string.Empty));
     }
 
     private JobLedger Ledger(LedgerEntry e)

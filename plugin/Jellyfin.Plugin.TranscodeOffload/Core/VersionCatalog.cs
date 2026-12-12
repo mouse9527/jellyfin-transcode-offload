@@ -21,7 +21,10 @@ public sealed class VersionNode
 /// </summary>
 public interface IVersionCatalog
 {
-    /// <summary>按文件路径找视频条目，包括备用版本和归别的条目所有的条目。同一路径有多条时优先 <paramref name="preferId"/>，否则取最新的。</summary>
+    /// <summary>
+    /// 按文件路径找视频条目，包括备用版本和归别的条目所有的条目。同一路径有多条时优先 <paramref name="preferId"/>，否则取最新的。
+    /// 空白路径返回 null，不查库（12.4 的 Path 条件为空白时会被省略，等于查全库）。
+    /// </summary>
     VersionNode? FindByPath(string path, Guid? preferId);
 
     VersionNode? FindById(Guid id);
@@ -49,14 +52,15 @@ public static class LinkInspector
         out VersionNode? output)
     {
         Guid? hint = Guid.TryParse(sourceItemId, out var parsed) && parsed != Guid.Empty ? parsed : null;
-        source = catalog.FindByPath(sourcePath, hint);
-        if (source is null && hint is Guid id && catalog.FindById(id) is { } byId && SamePath(byId.Path, sourcePath))
+        // 空白路径一律不查库：12.4 的 Path 条件为空白时整条省略，会查出全库任意条目（审查 R1）
+        source = Blank(sourcePath) ? null : catalog.FindByPath(sourcePath, hint);
+        if (source is null && !Blank(sourcePath) && hint is Guid id && catalog.FindById(id) is { } byId && SamePath(byId.Path, sourcePath))
         {
             // 台账里记的原片条目 id：只在它还指向同一个文件时用（文件被移动、改名后 Jellyfin 会建新条目，旧 id 不算）
             source = byId;
         }
 
-        output = catalog.FindByPath(outputPath, null);
+        output = Blank(outputPath) ? null : catalog.FindByPath(outputPath, null);
         var src = source;
         var outp = output;
 
@@ -68,12 +72,12 @@ public static class LinkInspector
         }
 
         var groupPaths = head is null ? Array.Empty<string>() : catalog.VersionPaths(head.Id);
-        var grouped = groupPaths.Any(p => SamePath(p, outputPath)) && groupPaths.Any(p => SamePath(p, sourcePath));
+        var grouped = !Blank(sourcePath) && !Blank(outputPath) && groupPaths.Any(p => SamePath(p, outputPath)) && groupPaths.Any(p => SamePath(p, sourcePath));
 
         return new LinkFacts
         {
             SourceFound = src is not null,
-            SourceFileExists = src is not null || catalog.FileExists(sourcePath),
+            SourceFileExists = src is not null || (!Blank(sourcePath) && catalog.FileExists(sourcePath)),
             OutputFound = outp is not null,
             SameItem = src is not null && outp is not null && src.Id.Equals(outp.Id),
             OutputListedBySource = grouped,
@@ -81,9 +85,12 @@ public static class LinkInspector
             OutputIsAlternateOfOther = outp?.PrimaryVersionId is Guid q && (src is null || !q.Equals(src.Id)),
             PreferOutputPrimary = preferOutputPrimary,
             // 默认播放 = 版本组主版本自己的文件（12.4 GetMediaSources 把条目自己排第一；库里显示、被点播放的是主版本）
-            DefaultIsOutput = head is not null && SamePath(head.Path, outputPath),
+            DefaultIsOutput = head is not null && !Blank(outputPath) && SamePath(head.Path, outputPath),
         };
     }
 
     private static bool SamePath(string? a, string? b) => string.Equals(a, b, StringComparison.Ordinal);
+
+    /// <summary>空白路径（台账缺成品路径等）：当成没找到，不查库、不算同组。</summary>
+    public static bool Blank(string? path) => string.IsNullOrWhiteSpace(path);
 }

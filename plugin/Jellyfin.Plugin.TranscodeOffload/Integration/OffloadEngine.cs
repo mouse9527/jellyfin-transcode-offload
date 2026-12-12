@@ -484,7 +484,8 @@ public sealed class OffloadEngine : IDisposable
 
                             var d = await _linker.TryLinkAsync(e, cfg.PreferOutputAsDefault, Ledger.Save, ct).ConfigureAwait(false);
                             JobStateMachine.ApplyLink(e, d, now, autoSelect);
-                            if (d == LinkDecision.Wait && e.VerifiedUtc < now.AddMinutes(-10))
+                            // 台账缺成品路径的单子永远等不到索引：不为它触发扫库（审查 R1）
+                            if (d == LinkDecision.Wait && e.VerifiedUtc < now.AddMinutes(-10) && !LinkInspector.Blank(e.OutputPath ?? e.ExpectedOutputPath))
                             {
                                 waitingForIndex = true;
                             }
