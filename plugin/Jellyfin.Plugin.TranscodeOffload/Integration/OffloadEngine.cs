@@ -559,7 +559,8 @@ public sealed class OffloadEngine : IDisposable
             foreach (var e in Ledger.Entries().Where(x => x.State == EntryState.Done))
             {
                 var facts = _linker.Inspect(e.SourcePath, e.OutputPath ?? e.ExpectedOutputPath, cfg.PreferOutputAsDefault, out _, out _);
-                if (!facts.OutputListedBySource && !facts.SameItem)
+                // 和跟踪用同一个口径（M-832）：原片被降成备用版本、成品当主版本也算链接还在，不退回 AwaitingLink
+                if (!VersionLinkPlanner.IsGrouped(facts))
                 {
                     e.State = EntryState.AwaitingLink;
                     e.UpdatedUtc = now;

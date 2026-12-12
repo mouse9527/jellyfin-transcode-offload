@@ -1,6 +1,6 @@
 {
   "category": "General",
-  "changelog": "0.3.1.0（M-815）：新增「网页默认打开实验性 PGS 和 VobSub 字幕渲染」，开关 DefaultRenderPgsWebScript 默认开、和其他开关独立：经 File Transformation 往网页注入脚本，浏览器第一次打开时把 localStorage 的 subtitlerenderpgs 写成 true（留标记 tow-pgs-default-v1，用户自己关掉后不改回）。同版包含 M-811 队列页修正。0.3.0.0（M-776）：新增「播放时自动选能直接播放的版本」，总开关 PreferDirectPlayVersion + 两个子开关，默认都关：服务端子开关（PreferDirectPlayServerReorder）在 POST PlaybackInfo 没指定版本时把能直放的版本排第一，适用于 Android TV 等不带 MediaSourceId 的客户端；网页子开关（PreferDirectPlayWebScript）经 File Transformation 插件往网页注入脚本，详情页按浏览器能力把版本下拉框默认值改成能直放的版本，不覆盖手选。0.2.0.0（M-747）：新增管理员接口「立即提交指定的一部片」POST /TranscodeOffload/Items/{itemId}/Submit（按扫描规则，不受每轮提交上限限制）；队列页顶部显示每台手机的状态（在线、电量、电池温度、是否插电、原因）；任务列表显示调度服务挂起（原因、次数、起始时间）和上次中止原因；插件停用时管理员提交 / 重试返回 409（拿到锁后再判断）。0.1.0.0：首个版本（M-727）。",
+  "changelog": "0.3.2.0（M-832）：修复「原片被降成备用版本（成品当主版本）后插件找不到原片」——按路径找条目时连备用版本一起找，「是否已同组」看组主版本的 GetAllVersions；这类单子不再一直停在 AwaitingLink、每小时触发扫库，每天对账也不再把它们退回 AwaitingLink。0.3.1.0（M-815）：新增「网页默认打开实验性 PGS 和 VobSub 字幕渲染」，开关 DefaultRenderPgsWebScript 默认开、和其他开关独立：经 File Transformation 往网页注入脚本，浏览器第一次打开时把 localStorage 的 subtitlerenderpgs 写成 true（留标记 tow-pgs-default-v1，用户自己关掉后不改回）。同版包含 M-811 队列页修正。0.3.0.0（M-776）：新增「播放时自动选能直接播放的版本」，总开关 PreferDirectPlayVersion + 两个子开关，默认都关：服务端子开关（PreferDirectPlayServerReorder）在 POST PlaybackInfo 没指定版本时把能直放的版本排第一，适用于 Android TV 等不带 MediaSourceId 的客户端；网页子开关（PreferDirectPlayWebScript）经 File Transformation 插件往网页注入脚本，详情页按浏览器能力把版本下拉框默认值改成能直放的版本，不覆盖手选。0.2.0.0（M-747）：新增管理员接口「立即提交指定的一部片」POST /TranscodeOffload/Items/{itemId}/Submit（按扫描规则，不受每轮提交上限限制）；队列页顶部显示每台手机的状态（在线、电量、电池温度、是否插电、原因）；任务列表显示调度服务挂起（原因、次数、起始时间）和上次中止原因；插件停用时管理员提交 / 重试返回 409（拿到锁后再判断）。0.1.0.0：首个版本（M-727）。",
   "description": "按规则找出电视 / Chrome 不能直接播放的片子，交给转码服务（接口 v1）离线转码；成品用 Jellyfin 自带 ffprobe 校验后挂成同一条目的版本，默认播放成品。",
   "guid": "e8ecaa6d-c322-471d-a34b-49e9b8092548",
   "name": "Transcode Offload",
@@ -8,7 +8,7 @@
   "owner": "mouse9527",
   "targetAbi": "12.4.0.0",
   "timestamp": "",
-  "version": "0.3.1.0",
+  "version": "0.3.2.0",
   "status": "Active",
   "autoUpdate": false,
   "assemblies": ["Jellyfin.Plugin.TranscodeOffload.dll"]

@@ -4,6 +4,15 @@ using System.Linq;
 
 namespace Jellyfin.Plugin.TranscodeOffload.Core;
 
+/// <summary>版本组里的一个条目，只取判断要用的字段（判断逻辑和单测不依赖 Jellyfin 的 Video）。</summary>
+public sealed class VersionNode
+{
+    public Guid Id { get; init; }
+    public string? Path { get; init; }
+    /// <summary>不为空 = 这是别的条目的备用版本（12.4 里插件挂的和按文件名归组的都会设）。</summary>
+    public Guid? PrimaryVersionId { get; init; }
+}
+
 public sealed class LinkFacts
 {
     public bool SourceFound { get; init; }
@@ -11,7 +20,10 @@ public sealed class LinkFacts
     public bool SourceFileExists { get; init; }
     public bool OutputFound { get; init; }
     public bool SameItem { get; init; }
-    /// <summary>原片条目的版本列表（GetAllVersions）里已经有成品路径。</summary>
+    /// <summary>
+    /// 原片所在版本组里已经有成品：看组主版本（原片是备用版本时是它的主版本，否则是原片自己）的 GetAllVersions，
+    /// 原片、成品谁当主版本都算（M-832）。
+    /// </summary>
     public bool OutputListedBySource { get; init; }
     /// <summary>原片已经是别的条目（不是成品）的备用版本。</summary>
     public bool SourceIsAlternateOfOther { get; init; }
@@ -37,6 +49,41 @@ public sealed class LinkFacts
 /// </summary>
 public static class VersionLinkPlanner
 {
+    /// <summary>
+    /// 按现状算链接事实（M-832）。
+    /// <paramref name="source"/> / <paramref name="output"/> 是按路径查到的条目，必须连备用版本一起查（12.4 的 FindByPath 会把备用版本滤掉，
+    /// 原片被降成备用版本后就「找不到原片」，见 VersionLinker.FindVideo）。
+    /// <paramref name="head"/> 是原片所在版本组的主版本（原片自己是主版本时就是原片），<paramref name="group"/> 是它的 GetAllVersions。
+    /// </summary>
+    public static LinkFacts Facts(
+        string outputPath,
+        VersionNode? source,
+        VersionNode? output,
+        VersionNode? head,
+        IReadOnlyCollection<VersionNode> group,
+        bool sourceFileExists,
+        bool preferOutputPrimary)
+    {
+        var listed = source is not null && group.Any(v =>
+            string.Equals(v.Path, outputPath, StringComparison.Ordinal) || (output is not null && v.Id.Equals(output.Id)));
+
+        return new LinkFacts
+        {
+            SourceFound = source is not null,
+            SourceFileExists = source is not null || sourceFileExists,
+            OutputFound = output is not null,
+            SameItem = source is not null && output is not null && source.Id.Equals(output.Id),
+            OutputListedBySource = listed,
+            SourceIsAlternateOfOther = source?.PrimaryVersionId is Guid p && (output is null || !p.Equals(output.Id)),
+            OutputIsAlternateOfOther = output?.PrimaryVersionId is Guid q && (source is null || !q.Equals(source.Id)),
+            PreferOutputPrimary = preferOutputPrimary,
+            DefaultIsOutput = head is not null && string.Equals(head.Path, outputPath, StringComparison.Ordinal),
+        };
+    }
+
+    /// <summary>原片和成品已经在同一个版本组里（跟踪时判完成、对账时判「链接还在」用的是同一个口径）。</summary>
+    public static bool IsGrouped(LinkFacts f) => f.SameItem || f.OutputListedBySource;
+
     public static LinkDecision Decide(LinkFacts f)
     {
         if (!f.SourceFound)
@@ -45,7 +92,7 @@ public static class VersionLinkPlanner
             return f.SourceFileExists ? LinkDecision.Wait : LinkDecision.SourceMissing;
         }
 
-        if (f.SameItem || f.OutputListedBySource)
+        if (IsGrouped(f))
         {
             if (!f.PreferOutputPrimary || f.DefaultIsOutput)
             {

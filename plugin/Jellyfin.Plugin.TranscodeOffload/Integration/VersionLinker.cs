@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.TranscodeOffload.Core;
+using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Persistence;
@@ -42,32 +43,62 @@ public sealed class VersionLinker
 
     public LinkFacts Inspect(string sourcePath, string outputPath, bool preferOutputPrimary, out Video? source, out Video? output)
     {
-        source = _library.FindByPath(sourcePath, false) as Video;
-        output = _library.FindByPath(outputPath, false) as Video;
+        source = FindVideo(sourcePath);
+        output = FindVideo(outputPath);
         var src = source;
-        var outp = output;
-        var listed = src is not null && src.GetAllVersions().Any(v => string.Equals(v.Path, outputPath, StringComparison.Ordinal));
 
-        // 默认播放 = 版本组主版本自己的文件（12.4 GetMediaSources 把条目自己排第一；库里显示、被点播放的是主版本）
+        // 版本组主版本：原片是备用版本时是它的主版本，否则是原片自己。
+        // 默认播放 = 主版本自己的文件（12.4 GetMediaSources 把条目自己排第一；库里显示、被点播放的是主版本）
         var head = src;
         if (src?.PrimaryVersionId is Guid headId && _library.GetItemById(headId) is Video primaryOfGroup)
         {
             head = primaryOfGroup;
         }
 
-        return new LinkFacts
+        // 「是否已同组」看组主版本的 GetAllVersions（原片、成品谁当主版本都算）；再并上原片自己的，主版本取不到时也不漏
+        var group = new List<VersionNode>();
+        if (head is not null)
         {
-            SourceFound = src is not null,
-            SourceFileExists = src is not null || System.IO.File.Exists(sourcePath),
-            OutputFound = outp is not null,
-            SameItem = src is not null && outp is not null && src.Id.Equals(outp.Id),
-            OutputListedBySource = listed,
-            SourceIsAlternateOfOther = src?.PrimaryVersionId is Guid p && (outp is null || !p.Equals(outp.Id)),
-            OutputIsAlternateOfOther = outp?.PrimaryVersionId is Guid q && (src is null || !q.Equals(src.Id)),
-            PreferOutputPrimary = preferOutputPrimary,
-            DefaultIsOutput = head is not null && string.Equals(head.Path, outputPath, StringComparison.Ordinal),
-        };
+            group.AddRange(head.GetAllVersions().Select(Node));
+        }
+
+        if (src is not null && !ReferenceEquals(head, src))
+        {
+            group.AddRange(src.GetAllVersions().Select(Node));
+        }
+
+        return VersionLinkPlanner.Facts(
+            outputPath,
+            src is null ? null : Node(src),
+            output is null ? null : Node(output),
+            head is null ? null : Node(head),
+            group,
+            src is not null || System.IO.File.Exists(sourcePath),
+            preferOutputPrimary);
     }
+
+    /// <summary>
+    /// 按路径找视频条目，连备用版本一起找（M-832）。
+    /// 12.4 的 <c>ILibraryManager.FindByPath</c> 不设 <c>IncludeOwnedItems</c> / <c>IncludeAlternateVersions</c>，
+    /// 查询会滤掉 <c>PrimaryVersionId</c> 指向同库主版本的条目（插件挂的、按文件名归组的备用版本都是这样），
+    /// 也滤掉 <c>OwnerId</c> 有值的非附加内容（按文件名归组时 Jellyfin 给备用版本设了 <c>OwnerId</c> = 主版本）。
+    /// 只设 <c>IncludeAlternateVersions</c> 仍会被 <c>OwnerId</c> 那条滤掉，所以用 <c>IncludeOwnedItems</c>，两条都跳过；
+    /// 按完整文件路径查，查到的只会是这个文件自己的条目。排序和 FindByPath 一样取最新建的那个。
+    /// </summary>
+    internal Video? FindVideo(string path)
+        => _library.GetItemList(new InternalItemsQuery
+            {
+                Path = path,
+                IsFolder = false,
+                IncludeOwnedItems = true,
+                DtoOptions = new DtoOptions(true),
+            })
+            .OfType<Video>()
+            .OrderByDescending(v => v.DateCreated)
+            .FirstOrDefault();
+
+    private static VersionNode Node(Video v)
+        => new() { Id = v.Id, Path = v.Path, PrimaryVersionId = v.PrimaryVersionId };
 
     /// <summary>判断并（需要时）链接。entry.Link 记链接日志，save 把台账落盘（每一步之后调用）。</summary>
     public async Task<LinkDecision> TryLinkAsync(LedgerEntry entry, bool preferOutputPrimary, Action save, CancellationToken ct)
@@ -80,7 +111,7 @@ public sealed class VersionLinker
             return decision;
         }
 
-        // FindByPath 给的是新建的副本；按 id 取缓存里共享的那个实例再改
+        // 按路径查给的是新建的副本；按 id 取缓存里共享的那个实例再改
         var src = _library.GetItemById(source!.Id) as Video ?? source;
         var outp = _library.GetItemById(output!.Id) as Video ?? output;
         var outputPrimary = decision == LinkDecision.LinkOutputPrimary;
